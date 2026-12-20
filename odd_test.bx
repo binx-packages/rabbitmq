@@ -190,6 +190,19 @@ fn closed_why(events: Channel[rabbitmq.Event]) -> String {
   }
 }
 
+/*
+  The Closed event is sent while the connection's process is still in the
+  step that ended it. One more question is answered only after that step
+  has finished, so a test never ends halfway through it (and coverage
+  never misses its last lines).
+*/
+fn settled(conn: rabbitmq.Conn) {
+  match conn.channel() {
+    ok(_) -> panic("a channel on a closed connection")
+    err(_) -> {}
+  }
+}
+
 // ================================================================ opening
 
 fn another_protocol(l: net.Listener) {
@@ -582,7 +595,9 @@ fn broken_by(port: Int, bad: Bytes) -> String {
   let conn = client(port, "")
   let events = conn.events() ?? panic("no events")
   let _ = conn.channel() ?? panic("no channel")
-  closed_why(events)
+  let why = closed_why(events)
+  settled(conn)
+  why
 }
 
 fn test_a_frame_of_unknown_type() {
@@ -649,7 +664,9 @@ fn ended_by(port: Int, bad: Bytes) -> String {
   let conn = client(port, "")
   let events = conn.events() ?? panic("no events")
   let _ = conn.channel() ?? panic("no channel")
-  closed_why(events)
+  let why = closed_why(events)
+  settled(conn)
+  why
 }
 
 fn test_a_frame_too_big() {

@@ -1,0 +1,3519 @@
+/*
+  rabbitmq: a RabbitMQ client (AMQP 0-9-1), written in BinX.
+
+    import rabbitmq
+
+    fn main() -> ! {
+      let conn = rabbitmq.connect("amqp://guest:guest@localhost:5672/")?
+      let ch = conn.channel()?
+
+      ch.declare_queue("emails", rabbitmq.queue().durable())?
+      ch.publish("", "emails", rabbitmq.message("ana@example.com").persistent())?
+
+      let emails = ch.consume("emails", rabbitmq.consuming().prefetch(10))?
+      match emails.next_within(5_000)? {
+        some(d) -> {
+          print(d.text())
+          d.ack()?
+        }
+        none -> print("nothing in 5 seconds")
+      }
+
+      conn.close()
+    }
+
+  One connection carries many channels, and the server sends messages to
+  consumers whenever they arrive, so a connection is one process of its
+  own: it owns the socket and every channel's state, writes every frame,
+  and hears every frame from a reader process. Programs talk to it with
+  messages, so any number of processes can share a connection and its
+  channels, and nothing they do can race.
+
+  The file reads top to bottom:
+
+    connecting       amqp://user:password@host:port/vhost?settings
+    values           AMQP's typed values: headers and arguments
+    messages         what is published, what is received
+    settings         queues, exchanges, consumers
+    the connection   Conn: channels, blocked notices, closing
+    channels         Ch: declaring, binding, publishing, confirms, consuming
+    consumers        a consumer's own process between the connection and you
+    failures         the server's reply codes as failure kinds
+    the process      the process that owns the connection
+    the wire         frames, methods, properties and tables
+    tracing          OpenTelemetry's names for each operation
+*/
+
+import math
+import net
+import os
+import process
+import time
+import tls
+
+// ================================================================ connecting
+
+/*
+  Connects to RabbitMQ, as the URI specification says:
+
+    amqp://user:password@host:port/vhost?heartbeat=30&connection_name=shop
+    amqps://user:password@host/vhost?cacertfile=ca.pem
+
+  amqp:// uses port 5672 and amqps:// (TLS, certificates always checked)
+  5671 unless said. The user and password are guest and guest when
+  left out. The virtual host is what follows the first /, URL-decoded;
+  nothing there means "/", so `amqp://host`, `amqp://host/` and
+  `amqp://host/%2F` all use "/" (like Go's amqp091-go and Python's pika;
+  the URI specification would make `amqp://host/` an empty name, which
+  RabbitMQ never has). Settings:
+
+    heartbeat            seconds between heartbeats (60; 0: none)
+    connection_timeout   ms to connect and log in (30000)
+    channel_max          the most channels (2047; the server may lower it)
+    frame_max            the largest frame in bytes (131072; the server may lower it;
+                         RabbitMQ 4 refuses less than 8192)
+    auth_mechanism       plain (default), amqplain, or external (a TLS client certificate)
+    certfile, keyfile    a client certificate and its key (TLS)
+    cacertfile           the certificate authorities to trust (TLS; the system's by default)
+    server_name_indication   the name to check the server's certificate against
+    connection_name      shown in RabbitMQ's management UI
+    recover              true: reconnect by itself when the connection is lost (false)
+    recover_delay        ms before the first try to reconnect (1000), doubling each time
+    recover_max_delay    the longest wait between tries (30000)
+    recover_attempts     tries before giving up (0: never give up)
+
+  With recover=true, a lost connection (the network, a heartbeat that
+  didn't come, the server restarting or closing it with 320) is opened
+  again, and everything is set up as before: channels, their prefetch,
+  confirms and transactions, the exchanges, queues and bindings this
+  connection declared, and its consumers. See the README's "Recovery".
+*/
+fn connect(url: String) -> Conn! {
+  open(parse_url(url)?)
+}
+
+// What an address says.
+type Config {
+  host: String
+  port: Int
+  secure: Bool
+  user: String
+  #[Sensitive]
+  password: String
+  vhost: String
+  heartbeat: Int
+  timeout: Int
+  channel_max: Int
+  frame_max: Int
+  mechanism: String
+  cert: String
+  key: String
+  ca: String
+  server_name: String
+  name: String
+  recover: Bool
+  recover_delay: Int
+  recover_max_delay: Int
+  recover_attempts: Int
+}
+
+private fn parse_url(url: String) -> Config! {
+  var rest = url.trim()
+  var cfg = Config("localhost", 5672, false, "guest", "guest", "/", 60, 30_000, 2047, 131072, "plain", "", "", "", "", "", false, 1_000, 30_000, 0)
+  if rest.starts_with("amqps://") {
+    cfg.secure = true
+    cfg.port = 5671
+    rest = rest.slice(8, rest.len())
+  } else if rest.starts_with("amqp://") {
+    rest = rest.slice(7, rest.len())
+  } else {
+    return Invalid("rabbitmq: an address starts with amqp:// or amqps://, got {visible(url)}")
+  }
+
+  // The settings after ?.
+  var query = ""
+  let q = rest.find("?") ?? -1
+  if q >= 0 {
+    query = rest.slice(q + 1, rest.len())
+    rest = rest.slice(0, q)
+  }
+
+  // The virtual host after the first /.
+  let slash = rest.find("/") ?? -1
+  if slash >= 0 {
+    let path = rest.slice(slash + 1, rest.len())
+    if path.contains("/") {
+      return Invalid("rabbitmq: a virtual host's / is written %2F, got {visible(url)}")
+    }
+    if path != "" {
+      cfg.vhost = decode(path)?
+    }
+    rest = rest.slice(0, slash)
+  }
+
+  // user:password@ before the host.
+  let at = last_at(rest)
+  if at >= 0 {
+    let who = rest.slice(0, at)
+    rest = rest.slice(at + 1, rest.len())
+    let colon = who.find(":") ?? -1
+    if colon >= 0 {
+      cfg.user = decode(who.slice(0, colon))?
+      cfg.password = decode(who.slice(colon + 1, who.len()))?
+    } else {
+      cfg.user = decode(who)?
+      cfg.password = ""
+    }
+  }
+
+  // host, host:port or [ipv6]:port.
+  if rest.starts_with("[") {
+    let end = rest.find("]") ?? -1
+    if end < 0 {
+      return Invalid("rabbitmq: a [ without its ] in {visible(url)}")
+    }
+    cfg.host = rest.slice(1, end)
+    let after = rest.slice(end + 1, rest.len())
+    if after.starts_with(":") {
+      cfg.port = port_of(after.slice(1, after.len()))?
+    } else if after != "" {
+      return Invalid("rabbitmq: not an address: {visible(url)}")
+    }
+  } else if rest != "" {
+    let hp = rest.split(":")
+    if hp.len() > 2 {
+      return Invalid("rabbitmq: an IPv6 address goes in brackets: amqp://[::1]:5672")
+    }
+    if hp[0] != "" {
+      cfg.host = decode(hp[0])?
+    }
+    if hp.len() == 2 {
+      cfg.port = port_of(hp[1])?
+    }
+  }
+
+  for pair in query.split("&") {
+    if pair == "" {
+      continue
+    }
+    let eq = pair.find("=") ?? pair.len()
+    let name = pair.slice(0, eq)
+    let value = decode(if eq < pair.len() { pair.slice(eq + 1, pair.len()) } else { "" })?
+    match name {
+      "heartbeat" -> cfg.heartbeat = number(name, value, 0, 65535)?
+      "connection_timeout" -> cfg.timeout = number(name, value, 1, 86_400_000)?
+      "channel_max" -> cfg.channel_max = number(name, value, 1, 65535)?
+      "frame_max" -> cfg.frame_max = number(name, value, 4096, 2147483647)?
+      "auth_mechanism" -> {
+        let m = value.lower()
+        if m != "plain" and m != "amqplain" and m != "external" {
+          return Invalid("rabbitmq: auth_mechanism is plain, amqplain or external, got {value}")
+        }
+        cfg.mechanism = m
+      }
+      "certfile" -> cfg.cert = value
+      "keyfile" -> cfg.key = value
+      "cacertfile" -> cfg.ca = value
+      "server_name_indication" -> cfg.server_name = value
+      "connection_name" -> cfg.name = value
+      "recover" -> {
+        if value != "true" and value != "false" {
+          return Invalid("rabbitmq: recover is true or false, got {value}")
+        }
+        cfg.recover = value == "true"
+      }
+      "recover_delay" -> cfg.recover_delay = number(name, value, 1, 3_600_000)?
+      "recover_max_delay" -> cfg.recover_max_delay = number(name, value, 1, 3_600_000)?
+      "recover_attempts" -> cfg.recover_attempts = number(name, value, 0, 1_000_000)?
+      _ -> return Invalid("rabbitmq: no setting named {name} (see the README for the list)")
+    }
+  }
+
+  if (cfg.cert == "") != (cfg.key == "") {
+    return Invalid("rabbitmq: a client certificate needs both certfile and keyfile")
+  }
+  if (cfg.cert != "" or cfg.ca != "") and not cfg.secure {
+    return Invalid("rabbitmq: certificates need TLS: use amqps://")
+  }
+  if cfg.mechanism == "external" and cfg.cert == "" {
+    return Invalid("rabbitmq: auth_mechanism=external logs in with a TLS client certificate: give certfile and keyfile")
+  }
+  cfg
+}
+
+// The last @: a password may contain one (written %40, but not always).
+private fn last_at(s: String) -> Int {
+  var at = -1
+  var i = 0
+  while i < s.len() {
+    if s.byte(i) == 64 {
+      at = i
+    }
+    i += 1
+  }
+  at
+}
+
+private fn port_of(text: String) -> Int! {
+  let p = text.to_int() ?? 0
+  if p < 1 or p > 65535 {
+    return Invalid("rabbitmq: not a port: {text}")
+  }
+  p
+}
+
+private fn number(name: String, value: String, lo: Int, hi: Int) -> Int! {
+  let n = value.to_int() ?? (lo - 1)
+  if n < lo or n > hi {
+    return Invalid("rabbitmq: {name} takes a number from {lo} to {hi}, got {value}")
+  }
+  n
+}
+
+// %XX escapes, as URLs write them.
+private fn decode(s: String) -> String! {
+  if not s.contains("%") {
+    return s
+  }
+  var out: List[Int] = []
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b == 37 {
+      if i + 2 >= s.len() {
+        return Invalid("rabbitmq: a % that isn't followed by two hex digits in an address")
+      }
+      let hi = hex_digit(s.byte(i + 1))
+      let lo = hex_digit(s.byte(i + 2))
+      if hi < 0 or lo < 0 {
+        return Invalid("rabbitmq: a % that isn't followed by two hex digits in an address")
+      }
+      out.push(hi * 16 + lo)
+      i += 3
+    } else {
+      out.push(b)
+      i += 1
+    }
+  }
+  match String.from_bytes(out) {
+    some(t) -> t
+    none -> Invalid("rabbitmq: an address that isn't UTF-8 text once decoded")
+  }
+}
+
+private fn hex_digit(b: Int) -> Int {
+  if b >= 48 and b <= 57 {
+    return b - 48
+  }
+  if b >= 97 and b <= 102 {
+    return b - 87
+  }
+  if b >= 65 and b <= 70 {
+    return b - 55
+  }
+  -1
+}
+
+// An address for messages: its password replaced.
+private fn visible(url: String) -> String {
+  let start = url.find("://") ?? -1
+  let at = last_at(url)
+  if start < 0 or at < start {
+    return url
+  }
+  let who = url.slice(start + 3, at)
+  let colon = who.find(":") ?? -1
+  if colon < 0 {
+    return url
+  }
+  url.slice(0, start + 3 + colon + 1) + "***" + url.slice(at, url.len())
+}
+
+// ================================================================ values
+
+/*
+  A value in a message's headers, or in the arguments of a queue, an
+  exchange or a consumer (x-message-ttl, x-dead-letter-exchange...). AMQP
+  types every value; these are the ones RabbitMQ uses.
+*/
+enum Value {
+  Text(s: String)
+  Number(n: Int)
+  Real(x: Float)
+  Flag(b: Bool)
+  Raw(b: Bytes)
+  // Milliseconds since 1970 (AMQP keeps whole seconds).
+  Moment(ms: Int)
+  // An exact decimal: `digits` with `scale` of them after the point.
+  Exact(digits: Int, scale: Int)
+  Items(list: List[Value])
+  Table(map: Map[String, Value])
+  Nothing
+
+  // The value as text: numbers and flags written out; "" for the rest.
+  fn text(self) -> String {
+    match self {
+      Text(s) -> s
+      Number(n) -> "{n}"
+      Real(x) -> "{x}"
+      Flag(b) -> "{b}"
+      Raw(b) -> b.to_string() ?? ""
+      Moment(ms) -> "{ms}"
+      Exact(d, s) -> exact_text(d, s)
+      _ -> ""
+    }
+  }
+
+  // The value as a whole number, if it is one.
+  fn int(self) -> Int? {
+    match self {
+      Number(n) -> n
+      Moment(ms) -> ms
+      Text(s) -> s.to_int()
+      _ -> none
+    }
+  }
+}
+
+private fn exact_text(digits: Int, scale: Int) -> String {
+  if scale <= 0 {
+    return "{digits}"
+  }
+  let sign = if digits < 0 { "-" } else { "" }
+  var d = "{if digits < 0 { -digits } else { digits }}"
+  while d.len() <= scale {
+    d = "0" + d
+  }
+  "{sign}{d.slice(0, d.len() - scale)}.{d.slice(d.len() - scale, d.len())}"
+}
+
+fn text(s: String) -> Value {
+  Text(s)
+}
+
+fn int(n: Int) -> Value {
+  Number(n)
+}
+
+fn flag(b: Bool) -> Value {
+  Flag(b)
+}
+
+fn real(x: Float) -> Value {
+  Real(x)
+}
+
+fn raw(b: Bytes) -> Value {
+  Raw(b)
+}
+
+fn moment(t: time.Time) -> Value {
+  Moment(t.unix_ms())
+}
+
+fn items(list: List[Value]) -> Value {
+  Items(list)
+}
+
+fn table(map: Map[String, Value]) -> Value {
+  Table(map)
+}
+
+// ================================================================ messages
+
+/*
+  A message's properties, as AMQP defines them. Every one is optional:
+  "" and 0 are "not set" (a delivery mode of 0 is "not said": RabbitMQ
+  then keeps the message in memory only).
+*/
+type Props {
+  content_type: String
+  content_encoding: String
+  headers: Map[String, Value]
+  // 2: persistent (written to disk on durable queues), 1: transient.
+  delivery_mode: Int
+  // 0 to 255; only priority queues (x-max-priority) use it.
+  priority: Int
+  correlation_id: String
+  reply_to: String
+  // Milliseconds, as text: the message expires after it ("60000").
+  expiration: String
+  message_id: String
+  // Milliseconds since 1970 (AMQP keeps whole seconds); 0 for none.
+  timestamp: Int
+  kind: String
+  user_id: String
+  app_id: String
+}
+
+private fn no_props() -> Props {
+  Props("", "", {}, 0, 0, "", "", "", "", 0, "", "", "")
+}
+
+/*
+  A message to publish, made with `rabbitmq.message(text)` or
+  `rabbitmq.message_bytes(data)` and its settings:
+
+    rabbitmq.message("\{\"id\": 42}")
+      .content_type("application/json")
+      .persistent()
+      .header("city", rabbitmq.text("Montreal"))
+*/
+type Message {
+  body: Bytes
+  props: Props
+  is_mandatory: Bool
+
+  fn content_type(self, t: String) -> Message {
+    var m = self
+    m.props.content_type = t
+    m
+  }
+
+  fn content_encoding(self, e: String) -> Message {
+    var m = self
+    m.props.content_encoding = e
+    m
+  }
+
+  // Kept on disk by durable queues, so a restart doesn't lose it.
+  fn persistent(self) -> Message {
+    var m = self
+    m.props.delivery_mode = 2
+    m
+  }
+
+  fn transient(self) -> Message {
+    var m = self
+    m.props.delivery_mode = 1
+    m
+  }
+
+  // 0 (lowest) to 255, for priority queues.
+  fn priority(self, p: Int) -> Message {
+    var m = self
+    m.props.priority = p
+    m
+  }
+
+  fn header(self, name: String, v: Value) -> Message {
+    var m = self
+    m.props.headers[name] = v
+    m
+  }
+
+  fn headers(self, map: Map[String, Value]) -> Message {
+    var m = self
+    for name in map.keys() {
+      m.props.headers[name] = map[name] ?? Nothing
+    }
+    m
+  }
+
+  fn correlation_id(self, id: String) -> Message {
+    var m = self
+    m.props.correlation_id = id
+    m
+  }
+
+  // Where answers go: a queue's name, or "amq.rabbitmq.reply-to" (direct reply-to).
+  fn reply_to(self, queue: String) -> Message {
+    var m = self
+    m.props.reply_to = queue
+    m
+  }
+
+  // Thrown away if still in a queue after `ms` milliseconds.
+  fn expires_in(self, ms: Int) -> Message {
+    var m = self
+    m.props.expiration = "{ms}"
+    m
+  }
+
+  fn message_id(self, id: String) -> Message {
+    var m = self
+    m.props.message_id = id
+    m
+  }
+
+  fn timestamp(self, t: time.Time) -> Message {
+    var m = self
+    m.props.timestamp = t.unix_ms()
+    m
+  }
+
+  // AMQP's `type` property: what kind of message this is ("order.paid").
+  fn kind(self, k: String) -> Message {
+    var m = self
+    m.props.kind = k
+    m
+  }
+
+  // Checked by RabbitMQ: must be the user this connection logged in as.
+  fn user_id(self, u: String) -> Message {
+    var m = self
+    m.props.user_id = u
+    m
+  }
+
+  fn app_id(self, a: String) -> Message {
+    var m = self
+    m.props.app_id = a
+    m
+  }
+
+  // Not routed to any queue? RabbitMQ sends it back (see Ch.returns)
+  // instead of dropping it.
+  fn mandatory(self) -> Message {
+    var m = self
+    m.is_mandatory = true
+    m
+  }
+}
+
+fn message(body: String) -> Message {
+  Message(body.to_bytes(), no_props(), false)
+}
+
+fn message_bytes(body: Bytes) -> Message {
+  Message(body, no_props(), false)
+}
+
+/*
+  A message received, by a consumer or `get`. Acknowledge it when done
+  (`d.ack()`), or give it back (`d.nack(true)` puts it back in the
+  queue, `d.nack(false)` drops it or sends it to the dead-letter
+  exchange). Unacknowledged messages go back to the queue when the
+  channel or connection closes.
+*/
+type Delivery {
+  body: Bytes
+  props: Props
+  tag: Int
+  redelivered: Bool
+  exchange: String
+  routing_key: String
+  // The consumer's tag; "" for `get`.
+  consumer: String
+  // `get` only: how many messages were left in the queue.
+  remaining: Int
+  ch: Ch
+
+  fn text(self) -> String {
+    self.body.to_string() ?? ""
+  }
+
+  fn header(self, name: String) -> Value? {
+    self.props.headers[name]
+  }
+
+  fn ack(self) -> ! {
+    self.ch.ack(self.tag, false)
+  }
+
+  // Back to the queue (`requeue`), or dropped / dead-lettered.
+  fn nack(self, requeue: Bool) -> ! {
+    self.ch.nack(self.tag, false, requeue)
+  }
+
+  fn reject(self, requeue: Bool) -> ! {
+    self.ch.reject(self.tag, requeue)
+  }
+}
+
+/*
+  What happens to a channel or connection, as it happens (see Ch.events
+  and Conn.events).
+*/
+enum Event {
+  // A mandatory message no queue took, sent back (312 NO_ROUTE).
+  Returned(code: Int, reason: String, exchange: String, routing_key: String, body: Bytes, props: Props)
+  // The server cancelled a consumer (its queue was deleted, say).
+  Cancelled(consumer: String)
+  // The server asked to pause (false) or resume (true) publishing.
+  Flow(active: Bool)
+  // RabbitMQ stopped reading this connection's publishes (memory or disk alarm).
+  Blocked(reason: String)
+  Unblocked
+  // The channel or connection closed; "" if the program closed it.
+  Closed(reason: String)
+  // (recover=true) The connection was lost, and is being opened again;
+  // then it was, and everything is set up again.
+  Recovering(reason: String)
+  Recovered
+}
+
+// ================================================================ settings
+
+/*
+  How to declare a queue: `rabbitmq.queue()` and its settings.
+
+    rabbitmq.queue().durable().dead_letters("failed")
+    rabbitmq.queue().quorum()
+*/
+type QueueSettings {
+  is_passive: Bool
+  is_durable: Bool
+  is_exclusive: Bool
+  is_auto_delete: Bool
+  args: Map[String, Value]
+
+  // Kept across restarts (with persistent messages, they are too).
+  fn durable(self) -> QueueSettings {
+    var q = self
+    q.is_durable = true
+    q
+  }
+
+  // Only this connection uses it, and it goes when the connection does.
+  fn exclusive(self) -> QueueSettings {
+    var q = self
+    q.is_exclusive = true
+    q
+  }
+
+  // Deleted once its last consumer cancels.
+  fn auto_delete(self) -> QueueSettings {
+    var q = self
+    q.is_auto_delete = true
+    q
+  }
+
+  // Only checks that the queue exists (NotFound if not): creates nothing.
+  fn passive(self) -> QueueSettings {
+    var q = self
+    q.is_passive = true
+    q
+  }
+
+  // A quorum queue: replicated, safe across node failures (durable).
+  fn quorum(self) -> QueueSettings {
+    var q = self.durable()
+    q.args["x-queue-type"] = Text("quorum")
+    q
+  }
+
+  // A stream: an append-only log that consumers read from any point (durable).
+  fn stream(self) -> QueueSettings {
+    var q = self.durable()
+    q.args["x-queue-type"] = Text("stream")
+    q
+  }
+
+  // Messages expire after `ms` milliseconds in the queue.
+  fn message_ttl(self, ms: Int) -> QueueSettings {
+    self.arg("x-message-ttl", Number(ms))
+  }
+
+  // The queue is deleted after `ms` milliseconds unused.
+  fn expires(self, ms: Int) -> QueueSettings {
+    self.arg("x-expires", Number(ms))
+  }
+
+  fn max_length(self, n: Int) -> QueueSettings {
+    self.arg("x-max-length", Number(n))
+  }
+
+  fn max_bytes(self, n: Int) -> QueueSettings {
+    self.arg("x-max-length-bytes", Number(n))
+  }
+
+  // When full: "drop-head" (the default), "reject-publish" or "reject-publish-dlx".
+  fn overflow(self, how: String) -> QueueSettings {
+    self.arg("x-overflow", Text(how))
+  }
+
+  // Rejected and expired messages go to this exchange ("" with a routing
+  // key: straight to a queue).
+  fn dead_letters(self, exchange: String) -> QueueSettings {
+    self.arg("x-dead-letter-exchange", Text(exchange))
+  }
+
+  fn dead_letter_key(self, key: String) -> QueueSettings {
+    self.arg("x-dead-letter-routing-key", Text(key))
+  }
+
+  // A priority queue, with priorities 0 to `max`.
+  fn max_priority(self, max: Int) -> QueueSettings {
+    self.arg("x-max-priority", Number(max))
+  }
+
+  // Quorum queues: after this many deliveries a message is dead-lettered.
+  fn delivery_limit(self, n: Int) -> QueueSettings {
+    self.arg("x-delivery-limit", Number(n))
+  }
+
+  // Only one consumer gets messages at a time; the others wait their turn.
+  fn single_active_consumer(self) -> QueueSettings {
+    self.arg("x-single-active-consumer", Flag(true))
+  }
+
+  fn arg(self, name: String, v: Value) -> QueueSettings {
+    var q = self
+    q.args[name] = v
+    q
+  }
+}
+
+fn queue() -> QueueSettings {
+  QueueSettings(false, false, false, false, {})
+}
+
+// What declaring a queue gives back.
+type QueueInfo {
+  // Its name: the one RabbitMQ made up when declared with "".
+  name: String
+  messages: Int
+  consumers: Int
+}
+
+/*
+  How to declare an exchange: `rabbitmq.exchange("topic")` (or "direct",
+  "fanout", "headers", "x-delayed-message"...) and its settings.
+*/
+type ExchangeSettings {
+  kind: String
+  is_passive: Bool
+  is_durable: Bool
+  is_auto_delete: Bool
+  is_internal: Bool
+  args: Map[String, Value]
+
+  fn durable(self) -> ExchangeSettings {
+    var x = self
+    x.is_durable = true
+    x
+  }
+
+  // Deleted once nothing is bound to it any more.
+  fn auto_delete(self) -> ExchangeSettings {
+    var x = self
+    x.is_auto_delete = true
+    x
+  }
+
+  // Only other exchanges publish to it, never clients.
+  fn internal(self) -> ExchangeSettings {
+    var x = self
+    x.is_internal = true
+    x
+  }
+
+  // Only checks that it exists (NotFound if not).
+  fn passive(self) -> ExchangeSettings {
+    var x = self
+    x.is_passive = true
+    x
+  }
+
+  // Messages no queue takes go to this exchange instead.
+  fn alternate(self, exchange: String) -> ExchangeSettings {
+    self.arg("alternate-exchange", Text(exchange))
+  }
+
+  fn arg(self, name: String, v: Value) -> ExchangeSettings {
+    var x = self
+    x.args[name] = v
+    x
+  }
+}
+
+fn exchange(kind: String) -> ExchangeSettings {
+  ExchangeSettings(kind, false, false, false, false, {})
+}
+
+/*
+  How to consume: `rabbitmq.consuming()` and its settings. By default
+  messages are acknowledged by you (d.ack()), and at most 100 wait
+  unacknowledged at once, so a slow consumer isn't flooded.
+*/
+type Consuming {
+  consumer_tag: String
+  is_auto_ack: Bool
+  is_exclusive: Bool
+  no_local: Bool
+  prefetch_count: Int
+  args: Map[String, Value]
+
+  // At most `n` messages unacknowledged at once (0: no limit).
+  fn prefetch(self, n: Int) -> Consuming {
+    var c = self
+    c.prefetch_count = n
+    c
+  }
+
+  // Acknowledged as they're sent: faster, but a message is lost if the
+  // program stops before handling it. Prefetch doesn't apply.
+  fn auto_ack(self) -> Consuming {
+    var c = self
+    c.is_auto_ack = true
+    c
+  }
+
+  // The only consumer of the queue.
+  fn exclusive(self) -> Consuming {
+    var c = self
+    c.is_exclusive = true
+    c
+  }
+
+  // A name of your choice for the consumer (RabbitMQ makes one up otherwise).
+  fn tag(self, t: String) -> Consuming {
+    var c = self
+    c.consumer_tag = t
+    c
+  }
+
+  // Streams: where to start ("first", "last", "next", an offset or a time).
+  fn offset(self, v: Value) -> Consuming {
+    self.arg("x-stream-offset", v)
+  }
+
+  // Consumers with a higher priority get messages first.
+  fn priority(self, p: Int) -> Consuming {
+    self.arg("x-priority", Number(p))
+  }
+
+  fn arg(self, name: String, v: Value) -> Consuming {
+    var c = self
+    c.args[name] = v
+    c
+  }
+}
+
+fn consuming() -> Consuming {
+  Consuming("", false, false, false, 100, {})
+}
+
+// ================================================================ the connection
+
+/*
+  A connection: copies are cheap, and every process of a program can use
+  the same one (its own process serializes what they ask). Open a channel
+  per process that publishes or consumes: channels are cheap too.
+*/
+type Conn {
+  box: Channel[Cmd]
+  host: String
+  port: Int
+  // What was agreed with the server.
+  frame_max: Int
+  channel_max: Int
+  heartbeat: Int
+  // What the server says about itself: product, version, capabilities...
+  server: Map[String, Value]
+  // How long each operation waits for an answer (ms; 0: as long as it takes).
+  timeout_ms: Int
+  tracer: Tracer?
+
+  // A new channel.
+  fn channel(self) -> Ch! {
+    let reply: Channel[Int!] = channel()
+    self.box.send(Reserve(reply))
+    let id = wait_int(self, reply)?
+    let ch = Ch(self, id, false)
+    call(ch, "channel.open", method(20, 10, shortstr("")), 20, 11, 0)?
+    ch
+  }
+
+  // Blocked and unblocked notices, and the connection's end
+  // (Closed(reason)): the channel closes after that.
+  fn events(self) -> Channel[Event]! {
+    listen(self, 0)
+  }
+
+  // A copy whose operations wait at most `ms` for their answer (30 s by default).
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.timeout_ms = if ms < 0 { 0 } else { ms }
+    c
+  }
+
+  // A copy that reports each operation to a tracer (see `Tracer`).
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+
+  // The server's version ("4.1.4"), from what it said when connecting.
+  fn server_version(self) -> String {
+    (self.server["version"] ?? Text("")).text()
+  }
+
+  // A new password or OAuth 2 token for this connection, before the old one expires.
+  fn update_secret(self, secret: String, reason: String) -> ! {
+    call(Ch(self, 0, false), "connection.update-secret", method(10, 70, longstr(secret.to_bytes()) + shortstr(reason)), 10, 71, 0)?
+  }
+
+  // Closed by an error or by `close`?
+  // (No answer within the time limit counts as closed: the connection's
+  // process is stuck writing to a server that stopped reading.)
+  fn is_closed(self) -> Bool {
+    let reply: Channel[Bool] = channel()
+    self.box.send(Ask(reply))
+    not (reply.receive_within(if self.timeout_ms > 0 { self.timeout_ms } else { 30_000 }) ?? false)
+  }
+
+  // Closes every channel and the connection, politely: RabbitMQ requeues
+  // what wasn't acknowledged. Closing twice does nothing.
+  fn close(self) {
+    let reply: Channel[Bool!] = channel()
+    self.box.send(Shut(reply))
+    let _ = reply.receive_within(if self.timeout_ms > 0 { self.timeout_ms } else { 30_000 })
+  }
+}
+
+// ================================================================ channels
+
+/*
+  A channel: where queues and exchanges are declared, messages published
+  and consumed. Channels are cheap; give each process its own, as the
+  AMQP specification advises, so one's failure (a channel error closes
+  the channel) doesn't stop the others.
+*/
+type Ch {
+  conn: Conn
+  id: Int
+  // Declares, binds, deletes and purges don't wait for answers (see no_wait).
+  quick: Bool
+
+  /*
+    A copy of the channel whose declares, binds, deletes and purges are
+    sent without waiting for the server's answer (AMQP's no-wait), like
+    Go's noWait: setting up thousands of queues at start takes one trip
+    instead of thousands. The server still checks each one: a refusal
+    closes the channel, and the channel's next call fails with why.
+    Counts come back as 0, and a queue named by the server ("") needs
+    the answer, so it's refused.
+  */
+  fn no_wait(self) -> Ch {
+    var c = self
+    c.quick = true
+    c
+  }
+
+  // ------------------------------------------------ queues
+
+  // Declares a queue (creating it if it doesn't exist). "" lets RabbitMQ
+  // name it: its name is in what this gives. Conflict if it exists with
+  // other settings.
+  fn declare_queue(self, name: String, s: QueueSettings) -> QueueInfo! {
+    check_name("queue", name)?
+    let bits = flags([s.is_passive, s.is_durable, s.is_exclusive, s.is_auto_delete, self.quick])
+    let m = method(50, 10, short(0) + shortstr(name) + octet(bits) + encode_table(s.args)?)
+    if self.quick {
+      if name == "" {
+        return Invalid("rabbitmq: a queue named by the server needs its answer: declare it without no_wait()")
+      }
+      post(self, "queue.declare", frame(1, self.id, m))?
+      if not s.is_passive {
+        remember(self, Replay("queue", name, "", "", false, m))
+      }
+      return QueueInfo(name, 0, 0)
+    }
+    let a = call(self, "queue.declare", m, 50, 11, 0)?
+    let named = str_at(a.args, 0)
+    if not s.is_passive {
+      remember(self, Replay("queue", named.s, "", "", name == "", m))
+    }
+    QueueInfo(named.s, u32(a.args, named.next), u32(a.args, named.next + 4))
+  }
+
+  // The queue's message and consumer counts; NotFound if it doesn't exist.
+  fn inspect_queue(self, name: String) -> QueueInfo! {
+    self.declare_queue(name, queue().passive())
+  }
+
+  // Deletes a queue: how many messages it had. `if_unused` and
+  // `if_empty` refuse (Conflict) when it has consumers or messages.
+  fn delete_queue(self, name: String, if_unused: Bool, if_empty: Bool) -> Int! {
+    check_name("queue", name)?
+    let m = method(50, 40, short(0) + shortstr(name) + octet(flags([if_unused, if_empty, self.quick])))
+    if self.quick {
+      post(self, "queue.delete", frame(1, self.id, m))?
+      forget(self, Replay("queue", name, "", "", false, empty()))
+      return 0
+    }
+    let a = call(self, "queue.delete", m, 50, 41, 0)?
+    forget(self, Replay("queue", name, "", "", false, empty()))
+    u32(a.args, 0)
+  }
+
+  // Deletes every message waiting in a queue: how many.
+  fn purge_queue(self, name: String) -> Int! {
+    check_name("queue", name)?
+    let m = method(50, 30, short(0) + shortstr(name) + octet(flags([self.quick])))
+    if self.quick {
+      post(self, "queue.purge", frame(1, self.id, m))?
+      return 0
+    }
+    let a = call(self, "queue.purge", m, 50, 31, 0)?
+    u32(a.args, 0)
+  }
+
+  // Messages published to `exchange` with `routing_key` go to `queue`.
+  fn bind_queue(self, queue: String, exchange: String, routing_key: String, args: Map[String, Value]) -> ! {
+    check_name("queue", queue)?
+    check_name("exchange", exchange)?
+    check_name("routing key", routing_key)?
+    let table = encode_table(args)?
+    self.ask("queue.bind", method(50, 20, short(0) + shortstr(queue) + shortstr(exchange) + shortstr(routing_key) + octet(flags([self.quick])) + table), 50, 21)?
+    remember(self, Replay("queue_binding", queue, exchange, routing_key, false, table))
+  }
+
+  fn unbind_queue(self, queue: String, exchange: String, routing_key: String, args: Map[String, Value]) -> ! {
+    check_name("queue", queue)?
+    check_name("exchange", exchange)?
+    check_name("routing key", routing_key)?
+    let table = encode_table(args)?
+    call(self, "queue.unbind", method(50, 50, short(0) + shortstr(queue) + shortstr(exchange) + shortstr(routing_key) + table), 50, 51, 0)?
+    forget(self, Replay("queue_binding", queue, exchange, routing_key, false, table))
+  }
+
+  // ------------------------------------------------ exchanges
+
+  fn declare_exchange(self, name: String, s: ExchangeSettings) -> ! {
+    check_name("exchange", name)?
+    check_name("exchange type", s.kind)?
+    let bits = flags([s.is_passive, s.is_durable, s.is_auto_delete, s.is_internal, self.quick])
+    let m = method(40, 10, short(0) + shortstr(name) + shortstr(s.kind) + octet(bits) + encode_table(s.args)?)
+    self.ask("exchange.declare", m, 40, 11)?
+    if not s.is_passive {
+      remember(self, Replay("exchange", name, "", "", false, m))
+    }
+  }
+
+  fn delete_exchange(self, name: String, if_unused: Bool) -> ! {
+    check_name("exchange", name)?
+    self.ask("exchange.delete", method(40, 20, short(0) + shortstr(name) + octet(flags([if_unused, self.quick]))), 40, 21)?
+    forget(self, Replay("exchange", name, "", "", false, empty()))
+  }
+
+  // Messages published to `source` with `routing_key` go on to `destination`.
+  fn bind_exchange(self, destination: String, source: String, routing_key: String, args: Map[String, Value]) -> ! {
+    check_name("exchange", destination)?
+    check_name("exchange", source)?
+    check_name("routing key", routing_key)?
+    let table = encode_table(args)?
+    self.ask("exchange.bind", method(40, 30, short(0) + shortstr(destination) + shortstr(source) + shortstr(routing_key) + octet(flags([self.quick])) + table), 40, 31)?
+    remember(self, Replay("exchange_binding", destination, source, routing_key, false, table))
+  }
+
+  fn unbind_exchange(self, destination: String, source: String, routing_key: String, args: Map[String, Value]) -> ! {
+    check_name("exchange", destination)?
+    check_name("exchange", source)?
+    check_name("routing key", routing_key)?
+    let table = encode_table(args)?
+    self.ask("exchange.unbind", method(40, 40, short(0) + shortstr(destination) + shortstr(source) + shortstr(routing_key) + octet(flags([self.quick])) + table), 40, 51)?
+    forget(self, Replay("exchange_binding", destination, source, routing_key, false, table))
+  }
+
+  // ------------------------------------------------ publishing
+
+  /*
+    Publishes a message to an exchange ("" is the default exchange,
+    which routes to the queue named by the routing key). It's written to
+    the connection when this returns; for the server's word that it took
+    it, use confirms (`confirm`, then `publish_confirmed` or
+    `publish_later`).
+  */
+  fn publish(self, exchange: String, routing_key: String, m: Message) -> ! {
+    let _ = send_message(self, exchange, routing_key, m)?
+  }
+
+  // Publishes and waits until the server confirms it took the message
+  // (turning confirms on first, if they aren't). Failed if it refused it.
+  fn publish_confirmed(self, exchange: String, routing_key: String, m: Message) -> ! {
+    self.publish_later(exchange, routing_key, m)?.wait()?
+  }
+
+  // Publishes, and gives what waits for the server's confirm later: many
+  // can be published before waiting for any.
+  fn publish_later(self, exchange: String, routing_key: String, m: Message) -> Confirmation! {
+    self.confirm()?
+    let seq = send_message(self, exchange, routing_key, m)?
+    Confirmation(self, seq)
+  }
+
+  // Waits until the server has confirmed everything published so far on
+  // this channel. Failed if it refused any.
+  fn wait_confirms(self) -> ! {
+    confirmed(self, 0)?
+  }
+
+  /*
+    Turns publisher confirms on: from now on the server confirms each
+    message once it has taken responsibility for it (written to disk for
+    persistent messages on durable queues). Doing it twice does nothing.
+  */
+  fn confirm(self) -> ! {
+    call(self, "confirm.select", method(85, 10, octet(0)), 85, 11, 0)?
+  }
+
+  // Mandatory messages no queue took, consumers the server cancelled,
+  // flow control, and the channel's end (Closed(reason)).
+  fn events(self) -> Channel[Event]! {
+    listen(self.conn, self.id)
+  }
+
+  // ------------------------------------------------ consuming
+
+  /*
+    Starts a consumer: messages come one at a time from `c.next()`, or
+    with `for d in c.deliveries`. Each runs on your process; acknowledge
+    with `d.ack()`.
+  */
+  fn consume(self, queue: String, s: Consuming) -> Consumer! {
+    check_name("queue", queue)?
+    check_name("consumer tag", s.consumer_tag)?
+    if not s.is_auto_ack and s.prefetch_count > 0 {
+      self.qos(s.prefetch_count, false)?
+    }
+    let tag = if s.consumer_tag != "" { s.consumer_tag } else { unique("consumer", self.id) }
+    let inbox: Channel[Item] = channel()
+    let deliveries: Channel[Delivery] = channel()
+    let ended: Channel[String] = channel()
+    let relay = spawn deliver(inbox, deliveries, ended, self)
+    spawn watch_relay(relay, self.conn.box, self.id, tag)
+
+    let token = trace_start(self, "receive", queue, "")
+    let reply: Channel[Answer!] = channel()
+    let bits = flags([s.no_local, s.is_auto_ack, s.is_exclusive, false])
+    self.conn.box.send(Consume(self.id, queue, shortstr(tag) + octet(bits) + encode_table(s.args)?, tag, inbox, reply))
+    let _ = wait_answer(self.conn, reply) catch e {
+      trace_end(self, token, e.message, "")
+      relay.stop()
+      return e
+    }
+    trace_end(self, token, "", "")
+    Consumer(deliveries, ended, tag, self)
+  }
+
+  /*
+    One message from a queue, without a consumer: none if it's empty.
+    Simple, but each is a round trip: consumers are much faster.
+    `auto_ack` acknowledges it as it's sent.
+  */
+  fn get(self, queue: String, auto_ack: Bool) -> Delivery?! {
+    check_name("queue", queue)?
+    let a = call(self, "basic.get", method(60, 70, short(0) + shortstr(queue) + octet(flags([auto_ack]))), 60, 71, 72)?
+    if a.method == 72 {
+      return none
+    }
+    let c = a.content ?? Content(no_props(), empty())
+    let tag = u64(a.args, 0)
+    let redelivered = u8(a.args, 8) & 1 == 1
+    let exchange = str_at(a.args, 9)
+    let key = str_at(a.args, exchange.next)
+    Delivery(c.body, c.props, tag, redelivered, exchange.s, key.s, "", u32(a.args, key.next), self)
+  }
+
+  /*
+    At most `count` unacknowledged messages for each consumer of this
+    channel (or for the whole channel, `global`), so the server doesn't
+    send more than a consumer can handle. 0: no limit.
+  */
+  fn qos(self, count: Int, global: Bool) -> ! {
+    if count < 0 or count > 65535 {
+      return Invalid("rabbitmq: prefetch is from 0 to 65535, got {count}")
+    }
+    call(self, "basic.qos", method(60, 10, long(0) + short(count) + octet(flags([global]))), 60, 11, 0)?
+  }
+
+  // Acknowledges delivery `tag` (and every one before it, `multiple`).
+  fn ack(self, tag: Int, multiple: Bool) -> ! {
+    post_tag(self, "basic.ack", tag, 80, octet(flags([multiple])))
+  }
+
+  // Refuses delivery `tag` (and every one before it, `multiple`): back to
+  // the queue (`requeue`), or dropped / dead-lettered.
+  fn nack(self, tag: Int, multiple: Bool, requeue: Bool) -> ! {
+    post_tag(self, "basic.nack", tag, 120, octet(flags([multiple, requeue])))
+  }
+
+  fn reject(self, tag: Int, requeue: Bool) -> ! {
+    post_tag(self, "basic.reject", tag, 90, octet(flags([requeue])))
+  }
+
+  // Sends again every message delivered on this channel and not yet acknowledged.
+  fn recover(self, requeue: Bool) -> ! {
+    call(self, "basic.recover", method(60, 110, octet(flags([requeue]))), 60, 111, 0)?
+  }
+
+  // Asks the server to pause (false) or resume (true) sending to this channel's consumers.
+  fn flow(self, active: Bool) -> ! {
+    call(self, "channel.flow", method(20, 20, octet(flags([active]))), 20, 21, 0)?
+  }
+
+  // ------------------------------------------------ transactions
+
+  // Publishes and acknowledgements on this channel now wait for `commit`
+  // (or are dropped by `rollback`), all together.
+  fn tx(self) -> ! {
+    call(self, "tx.select", method(90, 10, empty()), 90, 11, 0)?
+  }
+
+  fn commit(self) -> ! {
+    call(self, "tx.commit", method(90, 20, empty()), 90, 21, 0)?
+  }
+
+  fn rollback(self) -> ! {
+    call(self, "tx.rollback", method(90, 30, empty()), 90, 31, 0)?
+  }
+
+  // A method with no value in its answer: waited for, or (no_wait) only sent.
+  private fn ask(self, op: String, m: Bytes, class: Int, reply: Int) -> ! {
+    if self.quick {
+      return post(self, op, frame(1, self.id, m))
+    }
+    let _ = call(self, op, m, class, reply, 0)?
+  }
+
+  // ------------------------------------------------ closing
+
+  // Closes the channel: its consumers end, and unacknowledged messages
+  // go back to their queues. Closing twice does nothing.
+  fn close(self) {
+    let _ = call(self, "channel.close", method(20, 40, short(200) + shortstr("Goodbye") + short(0) + short(0)), 20, 41, 0) catch e { Answer(0, 0, empty(), none) }
+  }
+}
+
+// ------------------------------------------------ inside a channel
+
+// Tells the connection what to set up again after a recovery (with
+// recover=true; otherwise it forgets it at once).
+private fn remember(ch: Ch, r: Replay) {
+  ch.conn.box.send(Remember(r))
+}
+
+private fn forget(ch: Ch, r: Replay) {
+  ch.conn.box.send(Forget(r))
+}
+
+// A method that the server answers with `class`.`reply` (or `alt`).
+private fn call(ch: Ch, op: String, m: Bytes, class: Int, reply: Int, alt: Int) -> Answer! {
+  let token = trace_start(ch, op, "", "")
+  let box: Channel[Answer!] = channel()
+  ch.conn.box.send(Call(ch.id, m, class, reply, alt, box))
+  let a = wait_answer(ch.conn, box) catch e {
+    trace_end(ch, token, e.message, "")
+    return e
+  }
+  trace_end(ch, token, "", "")
+  a
+}
+
+// A frame that has no answer.
+private fn post(ch: Ch, op: String, frame: Bytes) -> ! {
+  let box: Channel[Int!] = channel()
+  ch.conn.box.send(Post(ch.id, frame, false, -1, box))
+  let _ = wait_int(ch.conn, box)?
+}
+
+// An acknowledgement of delivery `tag` (basic.ack, nack or reject).
+private fn post_tag(ch: Ch, op: String, tag: Int, m: Int, rest: Bytes) -> ! {
+  if tag < 0 {
+    return Invalid("rabbitmq: a delivery tag is never negative, got {tag}")
+  }
+  let unit = epoch_unit()
+  let box: Channel[Int!] = channel()
+  ch.conn.box.send(Post(ch.id, method_frame(ch.id, 60, m, longlong(tag % unit) + rest), false, tag / unit, box))
+  let _ = wait_int(ch.conn, box)?
+}
+
+// The frames of a message: its sequence number under confirms (0 otherwise).
+private fn send_message(ch: Ch, exchange: String, routing_key: String, m: Message) -> Int! {
+  check_name("exchange", exchange)?
+  check_name("routing key", routing_key)?
+  if m.props.priority < 0 or m.props.priority > 255 {
+    return Invalid("rabbitmq: a priority is from 0 to 255, got {m.props.priority}")
+  }
+  let token = trace_start(ch, "publish", exchange, routing_key)
+  let frames = method_frame(ch.id, 60, 40, short(0) + shortstr(exchange) + shortstr(routing_key) + octet(flags([m.is_mandatory, false]))) + content_frames(ch.id, m.props, m.body, ch.conn.frame_max)?
+  let box: Channel[Int!] = channel()
+  ch.conn.box.send(Post(ch.id, frames, true, -1, box))
+  let seq = wait_int(ch.conn, box) catch e {
+    trace_end(ch, token, e.message, m.props.message_id)
+    return e
+  }
+  trace_end(ch, token, "", m.props.message_id)
+  seq
+}
+
+private fn confirmed(ch: Ch, seq: Int) -> ! {
+  let box: Channel[Bool!] = channel()
+  ch.conn.box.send(Await(ch.id, seq, box))
+  let fine = wait_bool(ch.conn, box)?
+  if not fine {
+    return Failed("rabbitmq: the server refused a message (basic.nack)", {"nack": "yes"})
+  }
+}
+
+// What waits for the server's confirm of one message (see Ch.publish_later).
+type Confirmation {
+  ch: Ch
+  seq: Int
+
+  // Waits for it: Failed if the server refused the message.
+  fn wait(self) -> ! {
+    confirmed(self.ch, self.seq)?
+  }
+}
+
+// ================================================================ consumers
+
+/*
+  A consumer. Its messages come through its own process: if your code
+  closes `deliveries` or stops reading, only that process stops, and the
+  connection cancels the consumer, while every other channel and
+  consumer carries on.
+*/
+type Consumer {
+  deliveries: Channel[Delivery]
+  ended: Channel[String]
+  tag: String
+  ch: Ch
+
+  // The next message; none once the consumer has ended (cancelled, its
+  // channel or connection closed).
+  fn next(self) -> Delivery? {
+    self.deliveries.receive()
+  }
+
+  // The next message within `ms`, or none. Failed once the consumer has
+  // ended, with why.
+  fn next_within(self, ms: Int) -> Delivery?! {
+    match self.deliveries.receive_within(ms) {
+      some(d) -> return d
+      none -> {}
+    }
+    match self.ended.receive_within(0) {
+      some(why) -> {
+        self.ended.send(why)
+        return Unavailable("rabbitmq: the consumer has ended: {why}")
+      }
+      none -> {}
+    }
+    none
+  }
+
+  // Stops the consumer: messages already sent to it still come, then
+  // `next` gives none.
+  fn cancel(self) -> ! {
+    call(self.ch, "basic.cancel", method(60, 30, shortstr(self.tag) + octet(0)), 60, 31, 0)?
+  }
+}
+
+// What the connection's process sends a consumer's or listener's process.
+enum Item {
+  Deliver(body: Bytes, props: Props, tag: Int, redelivered: Bool, exchange: String, routing_key: String, consumer: String)
+  Note(e: Event)
+  End(why: String)
+}
+
+// A consumer's process: messages from the connection, on to `out`.
+private fn deliver(inbox: Channel[Item], out: Channel[Delivery], ended: Channel[String], ch: Ch) {
+  for item in inbox {
+    match item {
+      Deliver(body, props, tag, redelivered, exchange, key, consumer) -> out.send(Delivery(body, props, tag, redelivered, exchange, key, consumer, 0, ch))
+      Note(e) -> {}
+      End(why) -> {
+        ended.send(why)
+        out.close()
+        return
+      }
+    }
+  }
+}
+
+// An event listener's process.
+private fn notify(inbox: Channel[Item], out: Channel[Event]) {
+  for item in inbox {
+    match item {
+      Note(e) -> out.send(e)
+      End(why) -> {
+        out.send(Closed(why))
+        out.close()
+        return
+      }
+      _ -> {}
+    }
+  }
+}
+
+// Tells the connection when a consumer's or listener's process ends, so
+// it stops sending to it (and cancels the consumer).
+private fn watch_relay(p: Process, box: Channel[Cmd], ch: Int, tag: String) {
+  let _ = p.wait()
+  box.send(Gone(ch, tag))
+}
+
+private fn listen(conn: Conn, ch: Int) -> Channel[Event]! {
+  let inbox: Channel[Item] = channel()
+  let out: Channel[Event] = channel()
+  let relay = spawn notify(inbox, out)
+  let tag = unique("listener", ch)
+  spawn watch_relay(relay, conn.box, ch, tag)
+  let box: Channel[Bool!] = channel()
+  conn.box.send(Listen(ch, tag, inbox, box))
+  let _ = wait_bool(conn, box) catch e {
+    relay.stop()
+    return e
+  }
+  out
+}
+
+// ------------------------------------------------ waiting for answers
+
+private fn wait_answer(conn: Conn, box: Channel[Answer!]) -> Answer! {
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  match got {
+    some(r) -> r
+    none -> late(conn)
+  }
+}
+
+private fn wait_int(conn: Conn, box: Channel[Int!]) -> Int! {
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  match got {
+    some(r) -> r
+    none -> late(conn)
+  }
+}
+
+private fn wait_bool(conn: Conn, box: Channel[Bool!]) -> Bool! {
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  match got {
+    some(r) -> r
+    none -> late(conn)
+  }
+}
+
+// No answer in time: the connection's process is stuck writing (the
+// server stopped reading: a resource alarm), or gone.
+private fn late(conn: Conn) -> Error {
+  as_error("Unavailable", "rabbitmq: no answer in {conn.timeout_ms} ms", {"timeout": "yes"})
+}
+
+// A name for a consumer or listener, unique on its connection.
+private fn unique(kind: String, ch: Int) -> String {
+  "binx-{kind}-{os.pid()}-{ch}-{time.now_ms()}-{math.random_int(0, 999_999_999)}"
+}
+
+// ------------------------------------------------ recovery epochs
+
+/*
+  After a recovery, the server numbers deliveries and confirms from 1
+  again. The numbers this package gives out carry how many recoveries
+  came before (times 2^40), so an acknowledgement of a message from
+  before one is told apart: that message is redelivered anyway, and the
+  acknowledgement is dropped, never applied to another message.
+*/
+private fn epoch_unit() -> Int {
+  1_099_511_627_776
+}
+
+// ================================================================ failures
+
+/*
+  The server's reply codes as failure kinds, with the code in the field
+  `code`, its text in `reply`, and the class and method it refused in
+  `class_id` and `method_id`:
+
+    403 ACCESS_REFUSED, 530 NOT_ALLOWED   Forbidden (Unauthorized while logging in)
+    404 NOT_FOUND                          NotFound
+    405 RESOURCE_LOCKED                    Conflict (an exclusive queue in use)
+    406 PRECONDITION_FAILED                Conflict (declared again with other settings...)
+    311 CONTENT_TOO_LARGE, 540 NOT_IMPLEMENTED   Invalid
+    320 CONNECTION_FORCED, 506 RESOURCE_ERROR   Unavailable
+    anything else                          Failed
+*/
+private fn failure(code: Int, text: String, class: Int, meth: Int) -> Error {
+  var out: Error? = none
+  raise_code(code, text, class, meth) catch e { out = e }
+  out ?? panic("rabbitmq: a failure that wasn't")
+}
+
+private fn raise_code(code: Int, text: String, class: Int, meth: Int) -> ! {
+  let fields = {"code": "{code}", "reply": text, "class_id": "{class}", "method_id": "{meth}"}
+  let message = "rabbitmq: {text}"
+  match code {
+    403 -> Forbidden(message, fields)
+    530 -> Forbidden(message, fields)
+    404 -> NotFound(message, fields)
+    405 -> Conflict(message, fields)
+    406 -> Conflict(message, fields)
+    311 -> Invalid(message, fields)
+    540 -> Invalid(message, fields)
+    320 -> Unavailable(message, fields)
+    506 -> Unavailable(message, fields)
+    _ -> Failed(message, fields)
+  }
+}
+
+// A failure of this kind, as a value (to send to whoever waits for it).
+private fn as_error(kind: String, message: String, fields: Map[String, String]) -> Error {
+  var out: Error? = none
+  raise_kind(kind, message, fields) catch e { out = e }
+  out ?? panic("rabbitmq: a failure that wasn't")
+}
+
+private fn raise_kind(kind: String, message: String, fields: Map[String, String]) -> ! {
+  match kind {
+    "Invalid" -> Invalid(message, fields)
+    _ -> Unavailable(message, fields)
+  }
+}
+
+// The connection ended: why, as a failure.
+private fn gone(why: String, code: Int) -> Error {
+  if code > 0 {
+    return failure(code, why, 0, 0)
+  }
+  as_error("Unavailable", "rabbitmq: the connection is closed: {why}", {"closed": "yes"})
+}
+
+private fn mistake(message: String) -> Error {
+  as_error("Invalid", "rabbitmq: {message}", {})
+}
+
+// Names AMQP carries as short strings: at most 255 bytes, no zero byte
+// (RabbitMQ refuses one).
+private fn check_name(what: String, name: String) -> ! {
+  if name.len() > 255 {
+    return Invalid("rabbitmq: a {what} is at most 255 bytes, got {name.len()}")
+  }
+  if name.contains("\0") {
+    return Invalid("rabbitmq: a {what} can't contain a zero byte")
+  }
+}
+
+// ================================================================ the process
+
+// What the connection's process is asked, and told.
+enum Cmd {
+  // From the reader: a frame, or the end of the connection.
+  // `gen`: which reader (a recovery starts a new one; an old one's last
+  // words are ignored).
+  Got(f: Frame, gen: Int)
+  Lost(why: String, gen: Int)
+  // Time to send a heartbeat (or give up closing).
+  Tick
+  // From channels and connections.
+  Reserve(reply: Channel[Int!])
+  Call(ch: Int, m: Bytes, class: Int, answer: Int, alt: Int, reply: Channel[Answer!])
+  // `epoch` >= 0: an acknowledgement of a delivery from that epoch.
+  Post(ch: Int, frames: Bytes, publish: Bool, epoch: Int, reply: Channel[Int!])
+  Await(ch: Int, seq: Int, reply: Channel[Bool!])
+  Consume(ch: Int, queue: String, rest: Bytes, tag: String, inbox: Channel[Item], reply: Channel[Answer!])
+  Remember(r: Replay)
+  Forget(r: Replay)
+  Listen(ch: Int, tag: String, inbox: Channel[Item], reply: Channel[Bool!])
+  Gone(ch: Int, tag: String)
+  Ask(reply: Channel[Bool])
+  Shut(reply: Channel[Bool!])
+}
+
+type Frame {
+  kind: Int
+  ch: Int
+  payload: Bytes
+}
+
+// A method's answer: its ids, its arguments, and the message it carries.
+type Answer {
+  class: Int
+  method: Int
+  args: Bytes
+  content: Content?
+}
+
+type Content {
+  props: Props
+  body: Bytes
+}
+
+// A call waiting for its answer: the class and method that answer it.
+type Waiter {
+  class: Int
+  answer: Int
+  alt: Int
+  reply: Channel[Answer!]
+}
+
+// Someone waiting for a confirm: one sequence number, or (all) every one
+// up to `upto`.
+type ConfirmWait {
+  seq: Int
+  upto: Int
+  reply: Channel[Bool!]
+}
+
+/*
+  Something declared, to declare again after a recovery: an exchange or
+  a queue (`m`: its declare), or a binding (`name` to `source` with
+  `key`; `m`: its arguments). `named`: a queue the server named, which
+  gets a new name when declared again.
+*/
+type Replay {
+  kind: String
+  name: String
+  source: String
+  key: String
+  named: Bool
+  m: Bytes
+}
+
+// A consumer, to start again after a recovery.
+type Consuming_ {
+  queue: String
+  rest: Bytes
+}
+
+// A channel's state, kept by the connection's process.
+type ChanState {
+  waiting: List[Waiter]
+  confirming: Bool
+  next_seq: Int
+  unconfirmed: List[Int]
+  nacked: Map[Int, Bool]
+  awaits: List[ConfirmWait]
+  consumers: Map[String, Channel[Item]]
+  listeners: Map[String, Channel[Item]]
+  // A message arriving: its method, then its header, then its body.
+  incoming: Answer?
+  props: Props
+  size: Int
+  parts: List[Bytes]
+  received: Int
+  // To set up again after a recovery: basic.qos and tx.select, and the
+  // consumers.
+  setup: List[Bytes]
+  consuming: Map[String, Consuming_]
+  // Publishes of the epoch before, not settled when the connection was
+  // lost: true if not confirmed yet, false if refused (nack).
+  before: Map[Int, Bool]
+}
+
+private fn new_chan() -> ChanState {
+  ChanState([], false, 1, [], {}, [], {}, {}, none, no_props(), 0, [], 0, [], {}, {})
+}
+
+// The process that owns a connection.
+private fn run(box: Channel[Cmd], cfg: Config, l: Linked) {
+  let reader = spawn read_frames(l.link, box, l.hb, l.frame_max, l.rest, 0)
+  var o = Owner(box, l.link, l.hb, l.frame_max, l.channel_max, {}, {}, {}, [], "", [], 0, time.now_ms(), reader, none, cfg, 0, [])
+  if l.hb > 0 {
+    o.ticker = spawn tick(box, l.hb * 500)
+  }
+  for cmd in box {
+    o.handle(cmd)
+  }
+}
+
+private fn tick(box: Channel[Cmd], ms: Int) {
+  while true {
+    time.sleep(ms)
+    box.send(Tick)
+  }
+}
+
+private fn tick_once(box: Channel[Cmd], ms: Int) {
+  time.sleep(ms)
+  box.send(Tick)
+}
+
+type Owner {
+  box: Channel[Cmd]
+  link: Link
+  hb: Int
+  frame_max: Int
+  channel_max: Int
+  chans: Map[Int, ChanState]
+  // Why a channel the server closed was closed, until its number is reused.
+  closed_why: Map[Int, String]
+  listeners: Map[String, Channel[Item]]
+  // Calls on the connection itself (update-secret).
+  waiting: List[Waiter]
+  // Why the connection ended; "" while it works.
+  dead: String
+  shutting: List[Channel[Bool!]]
+  shut_by: Int
+  last_write: Int
+  reader: Process
+  ticker: Process?
+  cfg: Config
+  // How many recoveries so far: each starts a new reader and new numbers.
+  epoch: Int
+  // What to declare again after a recovery, in order.
+  topology: List[Replay]
+
+  var fn handle(self, cmd: Cmd) {
+    match cmd {
+      Got(f, gen) -> {
+        if self.dead == "" and gen == self.epoch {
+          self.frame(f)
+        }
+      }
+      Lost(why, gen) -> {
+        if gen == self.epoch {
+          self.finish(why, 0)
+        }
+      }
+      Tick -> self.tick()
+      Reserve(reply) -> self.reserve(reply)
+      Call(ch, m, class, answer, alt, reply) -> self.call(ch, m, Waiter(class, answer, alt, reply))
+      Post(ch, frames, publish, epoch, reply) -> self.post(ch, frames, publish, epoch, reply)
+      Await(ch, seq, reply) -> self.await(ch, seq, reply)
+      Consume(ch, queue, rest, tag, inbox, reply) -> {
+        if self.dead == "" {
+          match self.chans[ch] {
+            some(c) -> {
+              var st = c
+              st.consumers[tag] = inbox
+              if self.cfg.recover {
+                st.consuming[tag] = Consuming_(queue, rest)
+              }
+              self.chans[ch] = st
+            }
+            none -> {}
+          }
+        }
+        self.call(ch, method(60, 20, short(0) + shortstr(queue) + rest), Waiter(60, 21, 0, reply))
+      }
+      Remember(r) -> self.remember(r)
+      Forget(r) -> self.forget(r)
+      Listen(ch, tag, inbox, reply) -> self.listen(ch, tag, inbox, reply)
+      Gone(ch, tag) -> self.gone(ch, tag)
+      Ask(reply) -> reply.send(self.dead == "")
+      Shut(reply) -> self.shut(reply)
+    }
+  }
+
+  // ------------------------------------------------ writing
+
+  var fn write(self, data: Bytes) {
+    if self.dead != "" {
+      return
+    }
+    if not self.link.send(data) {
+      self.finish("the connection broke while writing", 0)
+      return
+    }
+    self.last_write = time.now_ms()
+  }
+
+  // (After the end, a late tick's heartbeat stops at `write`'s guard.)
+  var fn tick(self) {
+    if self.shutting.len() > 0 and time.now_ms() >= self.shut_by {
+      self.finish("closed", 0)
+      return
+    }
+    if self.hb > 0 and time.now_ms() - self.last_write >= self.hb * 500 {
+      self.write(frame(8, 0, empty()))
+    }
+  }
+
+  // ------------------------------------------------ what channels ask
+
+  var fn reserve(self, reply: Channel[Int!]) {
+    if self.dead != "" {
+      reply.send(gone(self.dead, 0))
+      return
+    }
+    var id = 1
+    while id <= self.channel_max {
+      if not self.chans.has(id) {
+        self.chans[id] = new_chan()
+        self.closed_why.remove(id)
+        reply.send(id)
+        return
+      }
+      id += 1
+    }
+    reply.send(mistake("all {self.channel_max} channels of this connection are open: close some, or share them"))
+  }
+
+  var fn call(self, ch: Int, m: Bytes, w: Waiter) {
+    if self.dead != "" {
+      w.reply.send(gone(self.dead, 0))
+      return
+    }
+    if ch == 0 {
+      self.waiting.push(w)
+      self.write(frame(1, 0, m))
+      return
+    }
+    match self.chans[ch] {
+      none -> w.reply.send(self.channel_gone(ch))
+      some(c) -> {
+        var st = c
+        // Set up again after a recovery.
+        if self.cfg.recover and ((w.class == 60 and w.answer == 11) or (w.class == 90 and w.answer == 11)) {
+          st.setup.push(m)
+        }
+        // confirm.select once is enough, and publishes count from it.
+        if w.class == 85 {
+          if st.confirming {
+            w.reply.send(Answer(85, 11, empty(), none))
+            return
+          }
+          st.confirming = true
+        }
+        st.waiting.push(w)
+        self.chans[ch] = st
+        self.write(frame(1, ch, m))
+      }
+    }
+  }
+
+  var fn post(self, ch: Int, frames: Bytes, publish: Bool, epoch: Int, reply: Channel[Int!]) {
+    if self.dead != "" {
+      reply.send(gone(self.dead, 0))
+      return
+    }
+    match self.chans[ch] {
+      none -> reply.send(self.channel_gone(ch))
+      some(c) -> {
+        // An acknowledgement from before a recovery: the message comes
+        // again anyway, and its number may be another message's now.
+        if epoch >= 0 and epoch != self.epoch {
+          reply.send(0)
+          return
+        }
+        var st = c
+        var seq = 0
+        if publish and st.confirming {
+          seq = st.next_seq
+          st.next_seq += 1
+          st.unconfirmed.push(seq)
+          self.chans[ch] = st
+        }
+        let before = self.epoch
+        self.write(frames)
+        if self.dead != "" {
+          reply.send(gone(self.dead, 0))
+          return
+        }
+        if self.epoch != before {
+          reply.send(lost_in_recovery())
+          return
+        }
+        reply.send(seq + self.epoch * epoch_unit())
+      }
+    }
+  }
+
+  var fn await(self, ch: Int, seq: Int, reply: Channel[Bool!]) {
+    if self.dead != "" {
+      reply.send(gone(self.dead, 0))
+      return
+    }
+    match self.chans[ch] {
+      none -> reply.send(self.channel_gone(ch))
+      some(c) -> {
+        var st = c
+        if not st.confirming {
+          reply.send(mistake("confirms are off on this channel: call ch.confirm() first"))
+          return
+        }
+        let unit = epoch_unit()
+        if seq > 0 and seq / unit != self.epoch {
+          // From before the last recovery: confirmed then, refused, or lost.
+          if seq / unit != self.epoch - 1 {
+            reply.send(lost_in_recovery())
+            return
+          }
+          match st.before[seq % unit] {
+            some(lost) -> {
+              if lost {
+                reply.send(lost_in_recovery())
+              } else {
+                reply.send(false)
+              }
+            }
+            none -> reply.send(true)
+          }
+          return
+        }
+        let n = seq % unit
+        let w = ConfirmWait(n, if n == 0 { st.next_seq - 1 } else { n }, reply)
+        if settled(st, w) {
+          reply.send(fine(st, w))
+          return
+        }
+        st.awaits.push(w)
+        self.chans[ch] = st
+      }
+    }
+  }
+
+  var fn listen(self, ch: Int, tag: String, inbox: Channel[Item], reply: Channel[Bool!]) {
+    if self.dead != "" {
+      reply.send(gone(self.dead, 0))
+      return
+    }
+    if ch == 0 {
+      self.listeners[tag] = inbox
+      reply.send(true)
+      return
+    }
+    match self.chans[ch] {
+      none -> reply.send(self.channel_gone(ch))
+      some(c) -> {
+        var st = c
+        st.listeners[tag] = inbox
+        self.chans[ch] = st
+        reply.send(true)
+      }
+    }
+  }
+
+  // A consumer's or listener's process ended: stop sending to it, and
+  // cancel the consumer on the server.
+  var fn gone(self, ch: Int, tag: String) {
+    if ch == 0 {
+      self.listeners.remove(tag)
+      return
+    }
+    match self.chans[ch] {
+      none -> {}
+      some(c) -> {
+        var st = c
+        if st.consumers.has(tag) {
+          st.consumers.remove(tag)
+          st.consuming.remove(tag)
+          self.chans[ch] = st
+          // no-wait: no answer comes.
+          self.write(frame(1, ch, method(60, 30, shortstr(tag) + octet(1))))
+          return
+        }
+        st.listeners.remove(tag)
+        self.chans[ch] = st
+      }
+    }
+  }
+
+  var fn shut(self, reply: Channel[Bool!]) {
+    if self.dead != "" {
+      reply.send(true)
+      return
+    }
+    self.shutting.push(reply)
+    if self.shutting.len() == 1 {
+      self.shut_by = time.now_ms() + 5_000
+      spawn tick_once(self.box, 5_000)
+      self.write(frame(1, 0, method(10, 50, short(200) + shortstr("Goodbye") + short(0) + short(0))))
+    }
+  }
+
+  private fn channel_gone(self, ch: Int) -> Error {
+    match self.closed_why[ch] {
+      some(why) -> gone_channel(why)
+      none -> mistake("channel {ch} is closed")
+    }
+  }
+
+  // ------------------------------------------------ what the server sends
+
+  var fn frame(self, f: Frame) {
+    if f.kind == 8 {
+      return
+    }
+    if f.ch == 0 {
+      self.connection_frame(f)
+      return
+    }
+    match self.chans[f.ch] {
+      none -> {}
+      some(c) -> {
+        if f.kind == 1 {
+          self.method_frame(f.ch, c, f.payload)
+        } else if f.kind == 2 {
+          self.header_frame(f.ch, c, f.payload)
+        } else if f.kind == 3 {
+          self.body_frame(f.ch, c, f.payload)
+        } else {
+          self.broken("a frame of unknown type {f.kind}")
+        }
+      }
+    }
+  }
+
+  var fn connection_frame(self, f: Frame) {
+    if f.kind != 1 or f.payload.len() < 4 {
+      self.broken("a frame on channel 0 that isn't a method")
+      return
+    }
+    let class = f.payload.uint16_be(0)
+    let m = f.payload.uint16_be(2)
+    if class == 10 and m == 50 {
+      let code = u16(f.payload, 4)
+      let text = str_at(f.payload, 6).s
+      self.write(frame(1, 0, method(10, 51, empty())))
+      self.finish(text, code)
+      return
+    }
+    if class == 10 and m == 51 {
+      self.finish("closed", 0)
+      return
+    }
+    if class == 10 and m == 60 {
+      self.tell_connection(Note(Blocked(str_at(f.payload, 4).s)))
+      return
+    }
+    if class == 10 and m == 61 {
+      self.tell_connection(Note(Unblocked))
+      return
+    }
+    if self.waiting.len() == 0 {
+      self.broken("an answer nobody asked for on channel 0 ({class}.{m})")
+      return
+    }
+    let w = self.waiting[0]
+    self.waiting = drop_first(self.waiting)
+    w.reply.send(Answer(class, m, f.payload.slice(4, f.payload.len()), none))
+  }
+
+  var fn tell_connection(self, item: Item) {
+    for tag in self.listeners.keys() {
+      match self.listeners[tag] {
+        some(inbox) -> inbox.send(item)
+        none -> {}
+      }
+    }
+  }
+
+  var fn method_frame(self, ch: Int, c: ChanState, payload: Bytes) {
+    if payload.len() < 4 {
+      self.broken("a method frame too short to read")
+      return
+    }
+    var st = c
+    let class = payload.uint16_be(0)
+    let m = payload.uint16_be(2)
+    let args = payload.slice(4, payload.len())
+
+    // Methods followed by a message: deliver, return, get-ok.
+    if class == 60 and (m == 60 or m == 50 or m == 71) {
+      st.incoming = Answer(class, m, args, none)
+      st.size = -1
+      st.parts = []
+      st.received = 0
+      self.chans[ch] = st
+      return
+    }
+
+    // The server closes the channel (a channel error).
+    if class == 20 and m == 40 {
+      let code = u16(args, 0)
+      let text = str_at(args, 2)
+      let cid = u16(args, text.next)
+      let mid = u16(args, text.next + 2)
+      self.write(frame(1, ch, method(20, 41, empty())))
+      self.end_channel(ch, st, failure(code, text.s, cid, mid), text.s)
+      self.closed_why[ch] = "{code} {text.s}"
+      return
+    }
+
+    // The server pauses or resumes this channel.
+    if class == 20 and m == 20 {
+      let active = u8(args, 0) & 1 == 1
+      self.write(frame(1, ch, method(20, 21, octet(flags([active])))))
+      tell(st, Note(Flow(active)))
+      return
+    }
+
+    // The server cancelled a consumer (its queue was deleted...).
+    if class == 60 and m == 30 {
+      let t = str_at(args, 0)
+      let tag = t.s
+      let nowait = u8(args, t.next) & 1 == 1
+      match st.consumers[tag] {
+        some(inbox) -> inbox.send(End("cancelled by the server"))
+        none -> {}
+      }
+      st.consumers.remove(tag)
+      st.consuming.remove(tag)
+      self.chans[ch] = st
+      tell(st, Note(Cancelled(tag)))
+      if not nowait {
+        self.write(frame(1, ch, method(60, 31, shortstr(tag))))
+      }
+      return
+    }
+
+    // Confirms: ack and nack from the server.
+    if class == 60 and (m == 80 or m == 120) {
+      let seq = u64(args, 0)
+      let bits = u8(args, 8)
+      self.confirm(ch, st, seq, bits & 1 == 1, m == 120)
+      return
+    }
+
+    // A consumer cancelled by us: its process ends after this.
+    if class == 60 and m == 31 {
+      let tag = str_at(args, 0).s
+      match st.consumers[tag] {
+        some(inbox) -> inbox.send(End("cancelled"))
+        none -> {}
+      }
+      st.consumers.remove(tag)
+      st.consuming.remove(tag)
+    }
+
+    // Everything else answers the oldest call.
+    if st.waiting.len() == 0 {
+      self.broken("an answer nobody asked for on channel {ch} ({class}.{m})")
+      return
+    }
+    let w = st.waiting[0]
+    st.waiting = drop_first(st.waiting)
+    self.chans[ch] = st
+    if w.class != class or (w.answer != m and w.alt != m) {
+      w.reply.send(mistake("the server answered {class}.{m} to a call that expected {w.class}.{w.answer}"))
+      return
+    }
+    w.reply.send(Answer(class, m, args, none))
+
+    // Our own channel.close is done: the channel ends.
+    if class == 20 and m == 41 {
+      self.end_channel(ch, st, mistake("channel {ch} is closed"), "closed")
+    }
+  }
+
+  var fn header_frame(self, ch: Int, c: ChanState, payload: Bytes) {
+    var st = c
+    if st.size != -1 {
+      self.broken("a content header nobody expected on channel {ch}")
+      return
+    }
+    st.size = u64(payload, 4)
+    let pr = props_at(payload, 12)
+    st.props = pr.p
+    if past(payload, pr.next) or payload.len() < 14 or st.size < 0 {
+      self.broken("a content header that can't be read")
+      return
+    }
+    self.chans[ch] = st
+    if st.size == 0 {
+      self.arrived(ch, st)
+    }
+  }
+
+  var fn body_frame(self, ch: Int, c: ChanState, payload: Bytes) {
+    var st = c
+    // A body belongs to a message under way whose header came.
+    let expected = match st.incoming {
+      some(_) -> st.size >= 0
+      none -> false
+    }
+    if not expected {
+      self.broken("a body nobody expected on channel {ch}")
+      return
+    }
+    st.parts.push(payload)
+    st.received += payload.len()
+    if st.received > st.size {
+      self.broken("a message longer than its header said")
+      return
+    }
+    self.chans[ch] = st
+    if st.received == st.size {
+      self.arrived(ch, st)
+    }
+  }
+
+  // A whole message: to its consumer, as a return, or to `get`.
+  var fn arrived(self, ch: Int, c: ChanState) {
+    var st = c
+    let a = st.incoming ?? Answer(0, 0, empty(), none)
+    st.incoming = none
+    st.size = 0
+    let body = join_all(st.parts)
+    st.parts = []
+    st.received = 0
+    if a.method == 60 {
+      let consumer = str_at(a.args, 0)
+      let tag = u64(a.args, consumer.next) + self.epoch * epoch_unit()
+      let redelivered = u8(a.args, consumer.next + 8) & 1 == 1
+      let exchange = str_at(a.args, consumer.next + 9)
+      let key = str_at(a.args, exchange.next)
+      self.chans[ch] = st
+      match st.consumers[consumer.s] {
+        some(inbox) -> inbox.send(Deliver(body, st.props, tag, redelivered, exchange.s, key.s, consumer.s))
+        none -> {}
+      }
+      return
+    }
+    if a.method == 50 {
+      let code = u16(a.args, 0)
+      let text = str_at(a.args, 2)
+      let exchange = str_at(a.args, text.next)
+      let key = str_at(a.args, exchange.next)
+      self.chans[ch] = st
+      tell(st, Note(Returned(code, text.s, exchange.s, key.s, body, st.props)))
+      return
+    }
+    // get-ok answers the oldest call.
+    if st.waiting.len() == 0 {
+      self.broken("a message nobody asked for on channel {ch}")
+      return
+    }
+    let w = st.waiting[0]
+    st.waiting = drop_first(st.waiting)
+    self.chans[ch] = st
+    // Its delivery tag carries the epoch too.
+    let args = longlong(u64(a.args, 0) + self.epoch * epoch_unit()) + a.args.slice(8, a.args.len())
+    w.reply.send(Answer(60, 71, args, Content(st.props, body)))
+  }
+
+  var fn confirm(self, ch: Int, c: ChanState, seq: Int, multiple: Bool, nack: Bool) {
+    var st = c
+    var left: List[Int] = []
+    for s in st.unconfirmed {
+      let covered = if multiple { s <= seq } else { s == seq }
+      if covered {
+        if nack {
+          st.nacked[s] = true
+        }
+      } else {
+        left.push(s)
+      }
+    }
+    st.unconfirmed = left
+    var still: List[ConfirmWait] = []
+    for w in st.awaits {
+      if settled(st, w) {
+        w.reply.send(fine(st, w))
+      } else {
+        still.push(w)
+      }
+    }
+    st.awaits = still
+    self.chans[ch] = st
+  }
+
+  // ------------------------------------------------ endings
+
+  // A channel ended: its calls fail with `e`, its consumers and listeners end.
+  var fn end_channel(self, ch: Int, st: ChanState, e: Error, why: String) {
+    for w in st.waiting {
+      w.reply.send(e)
+    }
+    for w in st.awaits {
+      w.reply.send(e)
+    }
+    for tag in st.consumers.keys() {
+      match st.consumers[tag] {
+        some(inbox) -> inbox.send(End(why))
+        none -> {}
+      }
+    }
+    for tag in st.listeners.keys() {
+      match st.listeners[tag] {
+        some(inbox) -> inbox.send(End(why))
+        none -> {}
+      }
+    }
+    self.chans.remove(ch)
+  }
+
+  // ------------------------------------------------ recovery
+
+  var fn remember(self, r: Replay) {
+    if not self.cfg.recover {
+      return
+    }
+    // Declared again: only the latest counts.
+    var out: List[Replay] = []
+    for t in self.topology {
+      if not same_replay(t, r) {
+        out.push(t)
+      }
+    }
+    out.push(r)
+    self.topology = out
+  }
+
+  var fn forget(self, r: Replay) {
+    if not self.cfg.recover {
+      return
+    }
+    var out: List[Replay] = []
+    for t in self.topology {
+      // A queue or exchange deleted takes its bindings with it.
+      let binding = t.kind == "queue_binding" or t.kind == "exchange_binding"
+      let of_queue = r.kind == "queue" and t.kind == "queue_binding" and t.name == r.name
+      let of_exchange = r.kind == "exchange" and binding and (t.source == r.name or (t.kind == "exchange_binding" and t.name == r.name))
+      if not (same_replay(t, r) or of_queue or of_exchange) {
+        out.push(t)
+      }
+    }
+    self.topology = out
+  }
+
+  /*
+    The connection was lost (recover=true): fail what waits on it, then
+    try to open it again, waiting longer each time. Meanwhile, what the
+    program asks fails at once with Unavailable (the field `recovering`
+    says so), so it can try again later; closing the connection stops
+    trying.
+  */
+  var fn recover(self, why: String) {
+    let e = as_error("Unavailable", "rabbitmq: the connection was lost ({why}); reconnecting", {"recovering": "yes"})
+    for id in self.chans.keys() {
+      match self.chans[id] {
+        some(c) -> {
+          var st = c
+          for w in st.waiting {
+            w.reply.send(e)
+          }
+          for w in st.awaits {
+            w.reply.send(e)
+          }
+          st.waiting = []
+          st.awaits = []
+          st.before = {}
+          for n in st.unconfirmed {
+            st.before[n] = true
+          }
+          for n in st.nacked.keys() {
+            st.before[n] = false
+          }
+          st.unconfirmed = []
+          st.nacked = {}
+          st.next_seq = 1
+          st.incoming = none
+          st.size = 0
+          st.parts = []
+          st.received = 0
+          self.chans[id] = st
+          tell(st, Note(Recovering(why)))
+        }
+        none -> {}
+      }
+    }
+    for w in self.waiting {
+      w.reply.send(e)
+    }
+    self.waiting = []
+    self.tell_connection(Note(Recovering(why)))
+    match self.ticker {
+      some(t) -> t.stop()
+      none -> {}
+    }
+    self.ticker = none
+    self.reader.stop()
+    self.link.shut()
+    self.epoch += 1
+    // Nothing is written while down: no heartbeats (a tick already on its
+    // way finds none to send).
+    self.hb = 0
+
+    var delay = self.cfg.recover_delay
+    var tries = 0
+    var next_try = time.now_ms() + delay
+    while self.dead == "" {
+      let left = next_try - time.now_ms()
+      if left > 0 {
+        match self.box.receive_within(left) {
+          some(cmd) -> self.while_down(cmd, e)
+          none -> {}
+        }
+        continue
+      }
+      tries += 1
+      match restore(self.cfg, self.topology, self.chans) {
+        ok(r) -> {
+          self.link = r.link
+          self.hb = r.hb
+          self.topology = r.topology
+          self.chans = r.chans
+          self.reader = spawn read_frames(r.link, self.box, r.hb, self.frame_max, r.rest, self.epoch)
+          if r.hb > 0 {
+            self.ticker = spawn tick(self.box, r.hb * 500)
+          }
+          self.last_write = time.now_ms()
+          for id in self.chans.keys() {
+            tell(self.chans[id] ?? new_chan(), Note(Recovered))
+          }
+          self.tell_connection(Note(Recovered))
+          return
+        }
+        err(fail) -> {
+          if self.cfg.recover_attempts > 0 and tries >= self.cfg.recover_attempts {
+            self.cfg.recover = false
+            self.finish("{why}; could not reconnect in {tries} tries: {fail.message}", 0)
+            return
+          }
+          delay = if delay * 2 < self.cfg.recover_max_delay { delay * 2 } else { self.cfg.recover_max_delay }
+          next_try = time.now_ms() + delay
+        }
+      }
+    }
+  }
+
+  // What the program asks while the connection is down.
+  var fn while_down(self, cmd: Cmd, e: Error) {
+    match cmd {
+      Shut(reply) -> {
+        self.cfg.recover = false
+        self.finish("closed", 0)
+        reply.send(true)
+      }
+      Reserve(reply) -> reply.send(e)
+      Call(ch, m, class, answer, alt, reply) -> reply.send(e)
+      Post(ch, frames, publish, epoch, reply) -> reply.send(e)
+      Await(ch, seq, reply) -> reply.send(e)
+      Consume(ch, queue, rest, tag, inbox, reply) -> reply.send(e)
+      Gone(ch, tag) -> {
+        self.listeners.remove(tag)
+        match self.chans[ch] {
+          some(c) -> {
+            var st = c
+            st.consumers.remove(tag)
+            st.consuming.remove(tag)
+            st.listeners.remove(tag)
+            self.chans[ch] = st
+          }
+          none -> {}
+        }
+      }
+      // Listening, asking, what was set up just before; and the old
+      // reader's last words and ticks, which change nothing.
+      _ -> self.handle(cmd)
+    }
+  }
+
+  // A frame this client can't make sense of: the connection can't be
+  // trusted any more, as AMQP says.
+  var fn broken(self, why: String) {
+    self.write(frame(1, 0, method(10, 50, short(505) + shortstr("UNEXPECTED_FRAME - {why}") + short(0) + short(0))))
+    // A server that breaks the protocol isn't tried again.
+    self.cfg.recover = false
+    self.finish("rabbitmq: {why}", 0)
+  }
+
+  // The connection ended (`code` > 0: the server closed it with that code).
+  var fn finish(self, why: String, code: Int) {
+    if self.dead != "" {
+      return
+    }
+    // Lost, not closed on purpose: open it again.
+    if self.cfg.recover and self.shutting.len() == 0 and (code == 0 or code == 320) and why != "closed" {
+      self.recover(if why == "" { "closed" } else { why })
+      return
+    }
+    self.dead = if why == "" { "closed" } else { why }
+    let e = gone(self.dead, code)
+    for id in self.chans.keys() {
+      match self.chans[id] {
+        some(st) -> self.end_channel(id, st, e, self.dead)
+        none -> {}
+      }
+    }
+    for w in self.waiting {
+      w.reply.send(e)
+    }
+    self.waiting = []
+    self.tell_connection(End(self.dead))
+    self.listeners = {}
+    for r in self.shutting {
+      r.send(true)
+    }
+    self.shutting = []
+    match self.ticker {
+      some(t) -> t.stop()
+      none -> {}
+    }
+    self.link.shut()
+  }
+}
+
+// The same thing declared (bindings: with the same key and arguments).
+private fn same_replay(a: Replay, b: Replay) -> Bool {
+  if a.kind != b.kind or a.name != b.name {
+    return false
+  }
+  if a.kind == "queue" or a.kind == "exchange" {
+    return true
+  }
+  a.source == b.source and a.key == b.key and a.m == b.m
+}
+
+private fn lost_in_recovery() -> Error {
+  as_error("Unavailable", "rabbitmq: the connection was lost and opened again before the server took this: send it again", {"recovered": "yes"})
+}
+
+// A connection opened again, set up as before.
+type Restored {
+  link: Link
+  hb: Int
+  rest: Bytes
+  topology: List[Replay]
+  chans: Map[Int, ChanState]
+}
+
+private fn restore(cfg: Config, topology: List[Replay], chans: Map[Int, ChanState]) -> Restored! {
+  let l = link_up(cfg)?
+  let r = replay(cfg, l, topology, chans) catch e {
+    l.link.shut()
+    return e
+  }
+  r
+}
+
+/*
+  Sets everything up again on a new connection, one answer at a time
+  (nothing else is read yet): the exchanges, queues and bindings, on a
+  channel of their own, then each channel of the program with its
+  prefetch, confirms and transactions, then its consumers.
+
+  What the server refuses now (a binding to an exchange someone else
+  deleted, say) is left out, and the rest carries on. A queue the server
+  named gets a new name, used by its bindings and consumers.
+*/
+private fn replay(cfg: Config, l: Linked, topology: List[Replay], chans: Map[Int, ChanState]) -> Restored! {
+  var h = Opening(l.link, l.rest, time.now_ms() + cfg.timeout)
+  var renamed: Map[String, String] = {}
+  var kept: List[Replay] = []
+
+  // The topology, on channel 1 (no channel of the program is open yet).
+  let _ = h.link.send(method_frame(1, 20, 10, shortstr("")))
+  h = expect(h, 20, 11, false)?.h
+  for t in topology {
+    var r = t
+    var m = r.m
+    var class = 40
+    var answer = 11
+    if r.kind == "queue" {
+      class = 50
+    } else if r.kind == "queue_binding" {
+      r.name = renamed[r.name] ?? r.name
+      m = method(50, 20, short(0) + shortstr(r.name) + shortstr(r.source) + shortstr(r.key) + octet(0) + r.m)
+      class = 50
+      answer = 21
+    } else if r.kind == "exchange_binding" {
+      m = method(40, 30, short(0) + shortstr(r.name) + shortstr(r.source) + shortstr(r.key) + octet(0) + r.m)
+      answer = 31
+    }
+    let _ = h.link.send(frame(1, 1, m))
+    let step = answer_on(h, 1, class, answer)?
+    h = step.h
+    if step.f.kind == 0 {
+      // Refused: the channel is closed; open it again for the rest.
+      let _ = h.link.send(method_frame(1, 20, 10, shortstr("")))
+      h = expect(h, 20, 11, false)?.h
+      continue
+    }
+    if r.named {
+      let fresh = str_at(step.f.payload, 0).s
+      renamed[r.name] = fresh
+      r.name = fresh
+    }
+    kept.push(r)
+  }
+  let _ = h.link.send(method_frame(1, 20, 40, short(200) + shortstr("Goodbye") + short(0) + short(0)))
+  h = expect(h, 20, 41, false)?.h
+
+  // The program's channels, as they were.
+  var out = chans
+  for id in chans.keys() {
+    var st = chans[id] ?? new_chan()
+    let _ = h.link.send(method_frame(id, 20, 10, shortstr("")))
+    h = expect(h, 20, 11, false)?.h
+    for m in st.setup {
+      let _ = h.link.send(frame(1, id, m))
+      h = expect(h, m.uint16_be(0), 11, false)?.h
+    }
+    if st.confirming {
+      let _ = h.link.send(method_frame(id, 85, 10, octet(0)))
+      h = expect(h, 85, 11, false)?.h
+    }
+    // Consumers last, without waiting for answers (no-wait): their
+    // messages may start at once.
+    for tag in st.consuming.keys() {
+      var c = st.consuming[tag] ?? Consuming_("", empty())
+      c.queue = renamed[c.queue] ?? c.queue
+      let at = 1 + c.rest.byte(0)
+      let rest = c.rest.slice(0, at) + octet(c.rest.byte(at) + 8) + c.rest.slice(at + 1, c.rest.len())
+      let _ = h.link.send(method_frame(id, 60, 20, short(0) + shortstr(c.queue) + rest))
+      st.consuming[tag] = c
+    }
+    out[id] = st
+  }
+  Restored(l.link, l.hb, h.buf, kept, out)
+}
+
+private fn gone_channel(why: String) -> Error {
+  as_error("Unavailable", "rabbitmq: the channel was closed by the server: {why}", {"closed": "yes"})
+}
+
+// To each of a channel's event listeners.
+private fn tell(st: ChanState, item: Item) {
+  for tag in st.listeners.keys() {
+    match st.listeners[tag] {
+      some(inbox) -> inbox.send(item)
+      none -> {}
+    }
+  }
+}
+
+// Has the server confirmed (or refused) what `w` waits for?
+private fn settled(st: ChanState, w: ConfirmWait) -> Bool {
+  for s in st.unconfirmed {
+    if (w.seq > 0 and s == w.seq) or (w.seq == 0 and s <= w.upto) {
+      return false
+    }
+  }
+  true
+}
+
+// ...and was it all taken (no nack)?
+private fn fine(st: ChanState, w: ConfirmWait) -> Bool {
+  if w.seq > 0 {
+    return not st.nacked.has(w.seq)
+  }
+  for s in st.nacked.keys() {
+    if s <= w.upto {
+      return false
+    }
+  }
+  true
+}
+
+private fn drop_first(ws: List[Waiter]) -> List[Waiter] {
+  var out: List[Waiter] = []
+  var i = 1
+  while i < ws.len() {
+    out.push(ws[i])
+    i += 1
+  }
+  out
+}
+
+// The reader: frames from the socket, to the connection's process. With
+// heartbeats, silence for two of them means the server is gone.
+private fn read_frames(link: Link, box: Channel[Cmd], hb: Int, frame_max: Int, rest: Bytes, gen: Int) {
+  var buf = rest
+  var at = 0
+  let limit = (if frame_max > 0 { frame_max } else { 131072 }) + 8
+  while true {
+    if buf.len() - at >= 7 {
+      let size = buf.uint32_be(at + 3)
+      if size > limit {
+        box.send(Lost("rabbitmq: a frame of {size} bytes, more than the {limit} agreed", gen))
+        return
+      }
+      if buf.len() - at >= size + 8 {
+        if buf.byte(at + 7 + size) != 206 {
+          box.send(Lost("rabbitmq: a frame without its end byte", gen))
+          return
+        }
+        box.send(Got(Frame(buf.byte(at), buf.uint16_be(at + 1), buf.slice(at + 7, at + 7 + size)), gen))
+        at += size + 8
+        continue
+      }
+    }
+    if at > 0 {
+      buf = buf.slice(at, buf.len())
+      at = 0
+    }
+    let got = link.recv(if hb > 0 { hb * 2000 } else { 0 }) catch e {
+      box.send(Lost("no heartbeat from the server in {hb * 2} seconds", gen))
+      return
+    }
+    match got {
+      some(chunk) -> buf = buf + chunk
+      none -> {
+        box.send(Lost("the server closed the connection", gen))
+        return
+      }
+    }
+  }
+}
+
+// ================================================================ opening
+
+// How the connection reaches the server: TCP, or TLS.
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+
+  fn send(self, data: Bytes) -> Bool {
+    match self {
+      Plain(c) -> c.write_bytes(data)
+      Secure(c) -> c.write_bytes(data)
+    }
+  }
+
+  // The next bytes: none when the server closed the connection; a
+  // failure when `ms` (> 0) passed without any.
+  fn recv(self, ms: Int) -> Bytes?! {
+    match self {
+      Plain(c) -> {
+        if ms > 0 {
+          return c.read_bytes_within(ms)?
+        }
+        c.read_bytes()
+      }
+      Secure(c) -> {
+        if ms > 0 {
+          return c.read_bytes_within(ms)?
+        }
+        c.read_bytes()
+      }
+    }
+  }
+
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+    }
+  }
+}
+
+private fn open(cfg: Config) -> Conn! {
+  let l = link_up(cfg)?
+  let box: Channel[Cmd] = channel()
+  spawn run(box, cfg, l)
+  Conn(box, cfg.host, cfg.port, l.frame_max, l.channel_max, l.hb, l.server, 30_000, none)
+}
+
+// An open connection, before its process starts: what was agreed, and
+// the bytes already read after connection.open-ok.
+type Linked {
+  link: Link
+  hb: Int
+  frame_max: Int
+  channel_max: Int
+  rest: Bytes
+  server: Map[String, Value]
+}
+
+// Connects, with TLS if asked, and opens AMQP on it.
+private fn link_up(cfg: Config) -> Linked! {
+  let deadline = time.now_ms() + cfg.timeout
+  let tcp = net.connect_within(cfg.host, cfg.port, cfg.timeout) catch e {
+    return Unavailable("rabbitmq: {e.message}")
+  }
+  var link = Plain(tcp)
+  if cfg.secure {
+    let name = if cfg.server_name != "" { cfg.server_name } else { cfg.host }
+    let c = tls.upgrade_using(tcp, name, tls.Client(cfg.ca, cfg.cert, cfg.key, []), deadline) catch e {
+      return Unavailable("rabbitmq: TLS: {e.message}")
+    }
+    link = Secure(c)
+  }
+  let l = handshake(cfg, link, deadline) catch e {
+    link.shut()
+    return e
+  }
+  l
+}
+
+// AMQP's opening: the protocol header, logging in, agreeing on limits,
+// and the virtual host.
+private fn handshake(cfg: Config, link: Link, deadline: Int) -> Linked! {
+  // A write that fails shows at the next read (the connection is gone).
+  let _ = link.send(Bytes.from_list([65, 77, 81, 80, 0, 0, 9, 1]) ?? empty())
+  // connection.start: who the server is, and how it lets clients log in.
+  let first = expect(Opening(link, empty(), deadline), 10, 10, false)?
+  let start = first.f.payload
+  let server = table_at(start, 2, 0)
+  let mech_text = lstr_at(start, server.next)
+  if past(start, mech_text.next) {
+    return Failed("rabbitmq: connection.start can't be read")
+  }
+  let mechanisms = mech_text.b.to_string() ?? ""
+  let mech = cfg.mechanism.upper()
+  if not offers(mechanisms, mech) {
+    return Invalid("rabbitmq: the server doesn't offer the {mech} login (it offers {mechanisms})")
+  }
+  var response = empty()
+  if mech == "PLAIN" {
+    response = zero() + cfg.user.to_bytes() + zero() + cfg.password.to_bytes()
+  } else if mech == "AMQPLAIN" {
+    let t = encode_table({"LOGIN": Text(cfg.user), "PASSWORD": Text(cfg.password)})?
+    response = t.slice(4, t.len())
+  }
+  let _ = first.h.link.send(frame(1, 0, method(10, 11, encode_table(client_properties(cfg))? + shortstr(mech) + longstr(response) + shortstr("en_US"))))
+
+  // connection.tune: the server's limits; or a refusal.
+  let tuned = expect(first.h, 10, 30, true)?
+  let tune = tuned.f.payload
+  let server_channels = u16(tune, 0)
+  let server_frame = u32(tune, 2)
+  let server_hb = u16(tune, 6)
+  let channels = pick(cfg.channel_max, server_channels, 65535)
+  let frame_max = pick(cfg.frame_max, server_frame, 131072)
+  // heartbeat=0 turns heartbeats off, as Python's pika does (AMQP's rule,
+  // which Go and Java follow, would take the server's 60 instead).
+  let hb = if cfg.heartbeat == 0 { 0 } else { pick(cfg.heartbeat, server_hb, 0) }
+  let _ = tuned.h.link.send(frame(1, 0, method(10, 31, short(channels) + long(frame_max) + short(hb))))
+
+  // connection.open: the virtual host.
+  let _ = tuned.h.link.send(frame(1, 0, method(10, 40, shortstr(cfg.vhost) + shortstr("") + octet(0))))
+  let opened = expect(tuned.h, 10, 41, false)?
+  Linked(link, hb, frame_max, channels, opened.h.buf, server.map)
+}
+
+// Is `mech` in the server's space-separated list?
+private fn offers(list: String, mech: String) -> Bool {
+  for m in list.split(" ") {
+    if m == mech {
+      return true
+    }
+  }
+  false
+}
+
+// The smaller of two limits, as AMQP agrees them; 0 means "no limit"
+// (`none` stands for it).
+private fn pick(client: Int, server: Int, none_value: Int) -> Int {
+  if client == 0 and server == 0 {
+    return none_value
+  }
+  if client == 0 {
+    return server
+  }
+  if server == 0 {
+    return client
+  }
+  if client < server { client } else { server }
+}
+
+private fn client_properties(cfg: Config) -> Map[String, Value] {
+  var p: Map[String, Value] = {
+    "product": Text("binx-rabbitmq"),
+    "version": Text("0.1.0"),
+    "platform": Text("BinX {os.binx_version()}"),
+    "information": Text("https://github.com/binx-packages/rabbitmq"),
+    "capabilities": Table({
+      "publisher_confirms": Flag(true),
+      "exchange_exchange_bindings": Flag(true),
+      "basic.nack": Flag(true),
+      "consumer_cancel_notify": Flag(true),
+      "connection.blocked": Flag(true),
+      "authentication_failure_close": Flag(true),
+      "per_consumer_qos": Flag(true),
+    }),
+  }
+  if cfg.name != "" {
+    p["connection_name"] = Text(cfg.name)
+  }
+  p
+}
+
+// Reading frames while opening, before the connection's process starts:
+// each step gives the frame and the bytes left after it.
+type Opening {
+  link: Link
+  buf: Bytes
+  deadline: Int
+}
+
+type Step {
+  f: Frame
+  h: Opening
+}
+
+// The next frame that isn't a heartbeat.
+private fn next_frame(start: Opening) -> Step! {
+  var h = start
+  while true {
+    // The server answers a protocol it doesn't speak with its own header.
+    if h.buf.len() >= 8 and (h.buf.slice(0, 4).to_string() ?? "") == "AMQP" {
+      return Failed("rabbitmq: the server speaks AMQP {h.buf.byte(5)}-{h.buf.byte(6)}-{h.buf.byte(7)}, not 0-9-1")
+    }
+    if h.buf.len() >= 7 {
+      let size = h.buf.uint32_be(3)
+      if size > 1_048_576 {
+        return Failed("rabbitmq: a frame of {size} bytes while opening")
+      }
+      if h.buf.len() >= size + 8 {
+        if h.buf.byte(7 + size) != 206 {
+          return Failed("rabbitmq: a frame without its end byte")
+        }
+        let f = Frame(h.buf.byte(0), h.buf.uint16_be(1), h.buf.slice(7, 7 + size))
+        h.buf = h.buf.slice(size + 8, h.buf.len())
+        if f.kind != 8 {
+          return Step(f, h)
+        }
+        continue
+      }
+    }
+    let left = h.deadline - time.now_ms()
+    let got = h.link.recv(if left > 1 { left } else { 1 }) catch e {
+      return Unavailable("rabbitmq: the server didn't finish opening the connection in time", {"timeout": "yes"})
+    }
+    match got {
+      some(chunk) -> h.buf = h.buf + chunk
+      none -> return Unauthorized("rabbitmq: the server closed the connection while opening it: a wrong user or password, or a virtual host the user can't use")
+    }
+  }
+}
+
+// The method `class`.`m` (its arguments in the step's frame), or the
+// server's connection.close (while logging in, a 403 is a wrong user or
+// password).
+private fn expect(h: Opening, class: Int, m: Int, login: Bool) -> Step! {
+  check_step(next_frame(h)?, class, m, login)
+}
+
+/*
+  While recovering: the answer `class`.`m` on a channel, or a step whose
+  frame's kind is 0 when the server closed the channel instead (refusing
+  what was asked); the channel's close-ok is sent then.
+*/
+private fn answer_on(h: Opening, ch: Int, class: Int, m: Int) -> Step! {
+  let step = next_frame(h)?
+  let p = step.f.payload
+  if step.f.kind == 1 and step.f.ch == ch and p.len() >= 4 and p.uint16_be(0) == 20 and p.uint16_be(2) == 40 {
+    let _ = step.h.link.send(method_frame(ch, 20, 41, empty()))
+    return Step(Frame(0, ch, p.slice(4, p.len())), step.h)
+  }
+  check_step(step, class, m, false)
+}
+
+private fn check_step(step: Step, class: Int, m: Int, login: Bool) -> Step! {
+  let p = step.f.payload
+  if step.f.kind == 1 and p.len() >= 4 and p.uint16_be(0) == 10 and p.uint16_be(2) == 50 {
+    let code = u16(p, 4)
+    let text = str_at(p, 6)
+    if login and code == 403 {
+      return Unauthorized("rabbitmq: {text.s}", {"code": "403", "reply": text.s})
+    }
+    return failure(code, text.s, u16(p, text.next), u16(p, text.next + 2))
+  }
+  if step.f.kind == 1 and p.len() >= 4 and p.uint16_be(0) == 10 and p.uint16_be(2) == 20 {
+    return Invalid("rabbitmq: the server asks a login challenge (connection.secure), which PLAIN, AMQPLAIN and EXTERNAL logins never answer")
+  }
+  if step.f.kind != 1 or p.len() < 4 or p.uint16_be(0) != class or p.uint16_be(2) != m {
+    return Failed("rabbitmq: the server answered something other than {class}.{m} while opening")
+  }
+  Step(Frame(1, 0, p.slice(4, p.len())), step.h)
+}
+
+// ================================================================ the wire
+
+// A frame: type, channel, size, payload, and the end byte (206).
+private fn frame(kind: Int, ch: Int, payload: Bytes) -> Bytes {
+  octet(kind) + short(ch) + long(payload.len()) + payload + octet(206)
+}
+
+private fn method(class: Int, m: Int, args: Bytes) -> Bytes {
+  short(class) + short(m) + args
+}
+
+private fn method_frame(ch: Int, class: Int, m: Int, args: Bytes) -> Bytes {
+  frame(1, ch, method(class, m, args))
+}
+
+// A message's header frame and its body, in frames of at most `frame_max`.
+private fn content_frames(ch: Int, p: Props, body: Bytes, frame_max: Int) -> Bytes! {
+  var parts = [frame(2, ch, short(60) + short(0) + longlong(body.len()) + encode_props(p)?)]
+  let room = (if frame_max > 0 { frame_max } else { 131072 }) - 8
+  var at = 0
+  while at < body.len() {
+    let end = if at + room < body.len() { at + room } else { body.len() }
+    parts.push(frame(3, ch, body.slice(at, end)))
+    at = end
+  }
+  join_all(parts)
+}
+
+/*
+  Joins many pieces into one. Pairs are joined, then pairs of pairs...:
+  each byte is copied about log2(pieces) times, where joining them one
+  after the other would copy the whole message for every frame of it.
+*/
+private fn join_all(parts: List[Bytes]) -> Bytes {
+  if parts.len() == 0 {
+    return empty()
+  }
+  var level = parts
+  while level.len() > 1 {
+    var next: List[Bytes] = []
+    var i = 0
+    while i + 1 < level.len() {
+      next.push(level[i] + level[i + 1])
+      i += 2
+    }
+    if i < level.len() {
+      next.push(level[i])
+    }
+    level = next
+  }
+  level[0]
+}
+
+private fn encode_props(p: Props) -> Bytes! {
+  var bits = 0
+  var out = empty()
+  if p.content_type != "" {
+    bits = bits | 32768
+    out = out + checked_shortstr("content type", p.content_type)?
+  }
+  if p.content_encoding != "" {
+    bits = bits | 16384
+    out = out + checked_shortstr("content encoding", p.content_encoding)?
+  }
+  if p.headers.len() > 0 {
+    bits = bits | 8192
+    out = out + encode_table(p.headers)?
+  }
+  if p.delivery_mode != 0 {
+    bits = bits | 4096
+    out = out + octet(p.delivery_mode)
+  }
+  if p.priority != 0 {
+    bits = bits | 2048
+    out = out + octet(p.priority)
+  }
+  if p.correlation_id != "" {
+    bits = bits | 1024
+    out = out + checked_shortstr("correlation id", p.correlation_id)?
+  }
+  if p.reply_to != "" {
+    bits = bits | 512
+    out = out + checked_shortstr("reply-to", p.reply_to)?
+  }
+  if p.expiration != "" {
+    bits = bits | 256
+    out = out + checked_shortstr("expiration", p.expiration)?
+  }
+  if p.message_id != "" {
+    bits = bits | 128
+    out = out + checked_shortstr("message id", p.message_id)?
+  }
+  if p.timestamp != 0 {
+    bits = bits | 64
+    out = out + longlong(p.timestamp / 1000)
+  }
+  if p.kind != "" {
+    bits = bits | 32
+    out = out + checked_shortstr("type", p.kind)?
+  }
+  if p.user_id != "" {
+    bits = bits | 16
+    out = out + checked_shortstr("user id", p.user_id)?
+  }
+  if p.app_id != "" {
+    bits = bits | 8
+    out = out + checked_shortstr("app id", p.app_id)?
+  }
+  short(bits) + out
+}
+
+private fn checked_shortstr(what: String, s: String) -> Bytes! {
+  check_name(what, s)?
+  shortstr(s)
+}
+
+// A table: its size, then each name and typed value.
+private fn encode_table(map: Map[String, Value]) -> Bytes! {
+  var out = empty()
+  for name in map.keys() {
+    if name.len() > 128 {
+      return Invalid("rabbitmq: a header or argument name is at most 128 bytes, got {name.len()}")
+    }
+    out = out + shortstr(name) + encode_value(map[name] ?? Nothing)?
+  }
+  long(out.len()) + out
+}
+
+private fn encode_value(v: Value) -> Bytes! {
+  match v {
+    Text(s) -> {
+      return octet(83) + longstr(s.to_bytes())
+    }
+    Number(n) -> {
+      if n >= -2147483648 and n <= 2147483647 {
+        return octet(73) + long(n)
+      }
+      return octet(108) + longlong(n)
+    }
+    Real(x) -> {
+      return octet(100) + longlong(float_bits(x))
+    }
+    Flag(b) -> {
+      return octet(116) + octet(if b { 1 } else { 0 })
+    }
+    Raw(b) -> {
+      return octet(120) + longstr(b)
+    }
+    Moment(ms) -> {
+      return octet(84) + longlong(ms / 1000)
+    }
+    Exact(digits, scale) -> {
+      if scale < 0 or scale > 255 or digits < -2147483648 or digits > 2147483647 {
+        return Invalid("rabbitmq: an AMQP decimal has at most 9 digits and a scale from 0 to 255")
+      }
+      return octet(68) + octet(scale) + long(digits)
+    }
+    Items(list) -> {
+      var out = empty()
+      for item in list {
+        out = out + encode_value(item)?
+      }
+      return octet(65) + long(out.len()) + out
+    }
+    Table(map) -> {
+      return octet(70) + encode_table(map)?
+    }
+    Nothing -> {
+      return octet(86)
+    }
+  }
+}
+
+/*
+  Reading AMQP's types from bytes at a position. Reading past the end
+  never stops the program: numbers read as 0, and the `next` position
+  passes the end, which callers check (`past`) to treat the whole frame
+  as broken.
+*/
+private fn u8(b: Bytes, at: Int) -> Int {
+  if at >= 0 and at + 1 <= b.len() { b.byte(at) } else { 0 }
+}
+
+private fn u16(b: Bytes, at: Int) -> Int {
+  if at >= 0 and at + 2 <= b.len() { b.uint16_be(at) } else { 0 }
+}
+
+private fn u32(b: Bytes, at: Int) -> Int {
+  if at >= 0 and at + 4 <= b.len() { b.uint32_be(at) } else { 0 }
+}
+
+private fn u64(b: Bytes, at: Int) -> Int {
+  if at >= 0 and at + 8 <= b.len() { b.int64_be(at) } else { 0 }
+}
+
+private fn past(b: Bytes, next: Int) -> Bool {
+  next > b.len()
+}
+
+// A short string, and where what follows starts.
+type Str {
+  s: String
+  next: Int
+}
+
+private fn str_at(b: Bytes, at: Int) -> Str {
+  let n = u8(b, at)
+  let end = at + 1 + n
+  if end > b.len() {
+    return Str("", end)
+  }
+  Str(b.slice(at + 1, end).to_string() ?? "", end)
+}
+
+type Blob {
+  b: Bytes
+  next: Int
+}
+
+private fn lstr_at(b: Bytes, at: Int) -> Blob {
+  let n = u32(b, at)
+  let end = at + 4 + n
+  if at + 4 > b.len() or end > b.len() {
+    return Blob(empty(), b.len() + 1)
+  }
+  Blob(b.slice(at + 4, end), end)
+}
+
+type Tab {
+  map: Map[String, Value]
+  next: Int
+}
+
+private fn table_at(b: Bytes, at: Int, depth: Int) -> Tab {
+  var out: Map[String, Value] = {}
+  let n = u32(b, at)
+  let end = at + 4 + n
+  if at + 4 > b.len() or end > b.len() or depth > 64 {
+    return Tab(out, b.len() + 1)
+  }
+  var pos = at + 4
+  while pos < end {
+    let name = str_at(b, pos)
+    let v = value_at(b, name.next, depth + 1)
+    if v.next > end {
+      return Tab(out, b.len() + 1)
+    }
+    out[name.s] = v.v
+    pos = v.next
+  }
+  Tab(out, end)
+}
+
+type Val {
+  v: Value
+  next: Int
+}
+
+// One typed value; `depth` stops tables nested without end.
+private fn value_at(b: Bytes, at: Int, depth: Int) -> Val {
+  let bad = b.len() + 1
+  if depth > 64 or at >= b.len() {
+    return Val(Nothing, bad)
+  }
+  let p = at + 1
+  match b.byte(at) {
+    116 -> Val(Flag(u8(b, p) != 0), p + 1)
+    98 -> Val(Number(signed(u8(b, p), 8)), p + 1)
+    66 -> Val(Number(u8(b, p)), p + 1)
+    115 -> Val(Number(signed(u16(b, p), 16)), p + 2)
+    85 -> Val(Number(signed(u16(b, p), 16)), p + 2)
+    117 -> Val(Number(u16(b, p)), p + 2)
+    73 -> Val(Number(signed(u32(b, p), 32)), p + 4)
+    105 -> Val(Number(u32(b, p)), p + 4)
+    108 -> Val(Number(u64(b, p)), p + 8)
+    76 -> Val(Number(u64(b, p)), p + 8)
+    102 -> Val(Real(float32(u32(b, p))), p + 4)
+    100 -> Val(Real(float64_bits(u64(b, p))), p + 8)
+    68 -> Val(Exact(signed(u32(b, p + 1), 32), u8(b, p)), p + 5)
+    83 -> {
+      let s = lstr_at(b, p)
+      match s.b.to_string() {
+        some(t) -> Val(Text(t), s.next)
+        none -> Val(Raw(s.b), s.next)
+      }
+    }
+    120 -> {
+      let s = lstr_at(b, p)
+      Val(Raw(s.b), s.next)
+    }
+    84 -> Val(Moment(u64(b, p) * 1000), p + 8)
+    70 -> {
+      let t = table_at(b, p, depth + 1)
+      Val(Table(t.map), t.next)
+    }
+    65 -> {
+      var list: List[Value] = []
+      let n = u32(b, p)
+      let end = p + 4 + n
+      if end > b.len() {
+        return Val(Nothing, bad)
+      }
+      var pos = p + 4
+      while pos < end {
+        let v = value_at(b, pos, depth + 1)
+        if v.next > end {
+          return Val(Nothing, bad)
+        }
+        list.push(v.v)
+        pos = v.next
+      }
+      Val(Items(list), end)
+    }
+    86 -> Val(Nothing, p)
+    _ -> Val(Nothing, bad)
+  }
+}
+
+type Prp {
+  p: Props
+  next: Int
+}
+
+private fn props_at(b: Bytes, at: Int) -> Prp {
+  var p = no_props()
+  let bits = u16(b, at)
+  var pos = at + 2
+  // A last bit set means more flags follow (never with RabbitMQ).
+  if bits & 1 == 1 {
+    return Prp(p, b.len() + 1)
+  }
+  if bits & 32768 != 0 {
+    let x = str_at(b, pos)
+    p.content_type = x.s
+    pos = x.next
+  }
+  if bits & 16384 != 0 {
+    let x = str_at(b, pos)
+    p.content_encoding = x.s
+    pos = x.next
+  }
+  if bits & 8192 != 0 {
+    let t = table_at(b, pos, 0)
+    p.headers = t.map
+    pos = t.next
+  }
+  if bits & 4096 != 0 {
+    p.delivery_mode = u8(b, pos)
+    pos += 1
+  }
+  if bits & 2048 != 0 {
+    p.priority = u8(b, pos)
+    pos += 1
+  }
+  if bits & 1024 != 0 {
+    let x = str_at(b, pos)
+    p.correlation_id = x.s
+    pos = x.next
+  }
+  if bits & 512 != 0 {
+    let x = str_at(b, pos)
+    p.reply_to = x.s
+    pos = x.next
+  }
+  if bits & 256 != 0 {
+    let x = str_at(b, pos)
+    p.expiration = x.s
+    pos = x.next
+  }
+  if bits & 128 != 0 {
+    let x = str_at(b, pos)
+    p.message_id = x.s
+    pos = x.next
+  }
+  if bits & 64 != 0 {
+    p.timestamp = u64(b, pos) * 1000
+    pos += 8
+  }
+  if bits & 32 != 0 {
+    let x = str_at(b, pos)
+    p.kind = x.s
+    pos = x.next
+  }
+  if bits & 16 != 0 {
+    let x = str_at(b, pos)
+    p.user_id = x.s
+    pos = x.next
+  }
+  if bits & 8 != 0 {
+    let x = str_at(b, pos)
+    p.app_id = x.s
+    pos = x.next
+  }
+  if bits & 4 != 0 {
+    pos = str_at(b, pos).next
+  }
+  Prp(p, pos)
+}
+
+private fn signed(n: Int, bits: Int) -> Int {
+  let top = 1 << (bits - 1)
+  if n >= top { n - (top << 1) } else { n }
+}
+
+private fn octet(n: Int) -> Bytes {
+  Bytes.from_list([n & 255]) ?? empty()
+}
+
+private fn short(n: Int) -> Bytes {
+  Bytes.from_list([(n >> 8) & 255, n & 255]) ?? empty()
+}
+
+private fn long(n: Int) -> Bytes {
+  Bytes.from_list([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255]) ?? empty()
+}
+
+private fn longlong(n: Int) -> Bytes {
+  Bytes.from_list([(n >> 56) & 255, (n >> 48) & 255, (n >> 40) & 255, (n >> 32) & 255, (n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255]) ?? empty()
+}
+
+private fn shortstr(s: String) -> Bytes {
+  octet(s.len()) + s.to_bytes()
+}
+
+private fn longstr(b: Bytes) -> Bytes {
+  long(b.len()) + b
+}
+
+private fn empty() -> Bytes {
+  "".to_bytes()
+}
+
+private fn zero() -> Bytes {
+  octet(0)
+}
+
+// Booleans packed into one octet, the first in the lowest bit.
+private fn flags(bs: List[Bool]) -> Int {
+  var out = 0
+  var i = 0
+  for b in bs {
+    if b {
+      out = out | (1 << i)
+    }
+    i += 1
+  }
+  out
+}
+
+// ------------------------------------------------ floats
+
+// AMQP's doubles and singles are IEEE 754, as BinX's math functions give them.
+private fn float_bits(x: Float) -> Int {
+  math.float_bits(x)
+}
+
+private fn float64_bits(bits: Int) -> Float {
+  math.float_from_bits(bits)
+}
+
+private fn float32(bits: Int) -> Float {
+  math.float32_from_bits(bits)
+}
+
+// ================================================================ tracing
+
+/*
+  Reports each operation, with OpenTelemetry's names for messaging:
+  `start` gets name, value pairs (messaging.system rabbitmq,
+  messaging.operation.name, messaging.destination.name,
+  messaging.rabbitmq.destination.routing_key, server.address,
+  server.port) and gives back a token; `end` gets the token and, on
+  failure, error.type and error.message (messaging.message.id for
+  publishes that have one). The observe package plugs in directly.
+*/
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+private fn trace_start(ch: Ch, op: String, destination: String, key: String) -> String {
+  match ch.conn.tracer {
+    none -> ""
+    some(t) -> {
+      var attrs = ["messaging.system", "rabbitmq", "messaging.operation.name", op, "server.address", ch.conn.host, "server.port", "{ch.conn.port}"]
+      if destination != "" or op == "publish" {
+        attrs.push("messaging.destination.name")
+        attrs.push(destination)
+      }
+      if key != "" {
+        attrs.push("messaging.rabbitmq.destination.routing_key")
+        attrs.push(key)
+      }
+      let start = t.start
+      start(attrs)
+    }
+  }
+}
+
+private fn trace_end(ch: Ch, token: String, failure: String, message_id: String) {
+  match ch.conn.tracer {
+    none -> {}
+    some(t) -> {
+      var attrs: List[String] = []
+      if message_id != "" {
+        attrs.push("messaging.message.id")
+        attrs.push(message_id)
+      }
+      if failure != "" {
+        attrs.push("error.type")
+        attrs.push("rabbitmq")
+        attrs.push("error.message")
+        attrs.push(failure)
+      }
+      let end = t.end
+      end(token, attrs)
+    }
+  }
+}

@@ -1,0 +1,164 @@
+// Addresses and their settings: no server needed.
+
+import rabbitmq
+
+// ------------------------------------------------ what an address means
+
+fn test_the_defaults() -> ! {
+  let c = rabbitmq.parse_url("amqp://")?
+  assert_eq(c.host, "localhost")
+  assert_eq(c.port, 5672)
+  assert_eq(c.secure, false)
+  assert_eq(c.user, "guest")
+  assert_eq(c.password, "guest")
+  assert_eq(c.vhost, "/")
+  assert_eq(c.heartbeat, 60)
+  assert_eq(c.timeout, 30_000)
+  assert_eq(c.channel_max, 2047)
+  assert_eq(c.frame_max, 131072)
+  assert_eq(c.mechanism, "plain")
+}
+
+fn test_a_whole_address() -> ! {
+  let c = rabbitmq.parse_url("  amqp://ana:s%40cret@rabbit.montreal.example:5673/shop  ")?
+  assert_eq(c.host, "rabbit.montreal.example")
+  assert_eq(c.port, 5673)
+  assert_eq(c.user, "ana")
+  assert_eq(c.password, "s@cret")
+  assert_eq(c.vhost, "shop")
+}
+
+fn test_the_virtual_host() -> ! {
+  assert_eq(rabbitmq.parse_url("amqp://host")?.vhost, "/")
+  assert_eq(rabbitmq.parse_url("amqp://host/")?.vhost, "/")
+  assert_eq(rabbitmq.parse_url("amqp://host/%2F")?.vhost, "/")
+  assert_eq(rabbitmq.parse_url("amqp://host/%2fquebec")?.vhost, "/quebec")
+  assert_eq(rabbitmq.parse_url("amqp://host/caf%C3%A9")?.vhost, "café")
+}
+
+fn test_recovery_settings() -> ! {
+  let off = rabbitmq.parse_url("amqp://host")?
+  assert_eq(off.recover, false)
+  assert_eq(off.recover_delay, 1_000)
+  assert_eq(off.recover_max_delay, 30_000)
+  assert_eq(off.recover_attempts, 0)
+  let on = rabbitmq.parse_url("amqp://host/?recover=true&recover_delay=250&recover_max_delay=8000&recover_attempts=5")?
+  assert_eq(on.recover, true)
+  assert_eq(on.recover_delay, 250)
+  assert_eq(on.recover_max_delay, 8000)
+  assert_eq(on.recover_attempts, 5)
+  assert_eq(rabbitmq.parse_url("amqp://host/?recover=false")?.recover, false)
+  match rabbitmq.parse_url("amqp://host/?recover=yes") {
+    ok(_) -> panic("recover=yes")
+    err(e) -> assert_eq(e.message.contains("true or false"), true)
+  }
+  match rabbitmq.parse_url("amqp://host/?recover_delay=0") {
+    ok(_) -> panic("recover_delay=0")
+    err(e) -> assert_eq(e.message.contains("recover_delay"), true)
+  }
+}
+
+fn test_tls_addresses() -> ! {
+  let c = rabbitmq.parse_url("amqps://host")?
+  assert_eq(c.secure, true)
+  assert_eq(c.port, 5671)
+  assert_eq(rabbitmq.parse_url("amqps://host:6671")?.port, 6671)
+}
+
+fn test_a_password_with_an_at() -> ! {
+  let c = rabbitmq.parse_url("amqp://ana:a@b@host")?
+  assert_eq(c.password, "a@b")
+  assert_eq(c.host, "host")
+}
+
+fn test_a_user_without_password() -> ! {
+  let c = rabbitmq.parse_url("amqp://ana@host")?
+  assert_eq(c.user, "ana")
+  assert_eq(c.password, "")
+}
+
+fn test_ipv6() -> ! {
+  let c = rabbitmq.parse_url("amqp://[::1]:5673/")?
+  assert_eq(c.host, "::1")
+  assert_eq(c.port, 5673)
+  assert_eq(rabbitmq.parse_url("amqp://[fe80::1]")?.port, 5672)
+}
+
+fn test_only_a_port() -> ! {
+  let c = rabbitmq.parse_url("amqp://:5680")?
+  assert_eq(c.host, "localhost")
+  assert_eq(c.port, 5680)
+}
+
+fn test_every_setting() -> ! {
+  let c = rabbitmq.parse_url("amqps://h/?heartbeat=0&connection_timeout=500&channel_max=10&frame_max=4096&auth_mechanism=EXTERNAL&certfile=c.pem&keyfile=k.pem&cacertfile=ca.pem&server_name_indication=rabbit.example&connection_name=shop%20orders&")?
+  assert_eq(c.heartbeat, 0)
+  assert_eq(c.timeout, 500)
+  assert_eq(c.channel_max, 10)
+  assert_eq(c.frame_max, 4096)
+  assert_eq(c.mechanism, "external")
+  assert_eq(c.cert, "c.pem")
+  assert_eq(c.key, "k.pem")
+  assert_eq(c.ca, "ca.pem")
+  assert_eq(c.server_name, "rabbit.example")
+  assert_eq(c.name, "shop orders")
+  assert_eq(rabbitmq.parse_url("amqp://h?auth_mechanism=amqplain")?.mechanism, "amqplain")
+  assert_eq(rabbitmq.parse_url("amqp://h?auth_mechanism=plain")?.mechanism, "plain")
+}
+
+// ------------------------------------------------ what it refuses
+
+fn refused(url: String, part: String) {
+  match rabbitmq.parse_url(url) {
+    ok(_) -> panic("{url} was taken")
+    err(e) -> {
+      if not e.message.contains(part) {
+        panic("{url}: {e.message}")
+      }
+      // The password never shows.
+      assert_eq(e.message.contains("hidden-pw"), false)
+    }
+  }
+}
+
+fn test_what_isnt_an_address() {
+  refused("http://ana:hidden-pw@host", "starts with amqp://")
+  refused("amqp://ana:hidden-pw@host/a/b", "written %2F")
+  refused("amqp://[::1", "without its ]")
+  refused("amqp://[::1]x", "not an address")
+  refused("amqp://::1", "in brackets")
+  refused("amqp://host:0", "not a port")
+  refused("amqp://host:65536", "not a port")
+  refused("amqp://host:http", "not a port")
+  refused("amqp://host/%zz", "two hex digits")
+  refused("amqp://host/a%4", "two hex digits")
+  refused("amqp://host/%ff", "UTF-8")
+}
+
+fn test_what_isnt_a_setting() {
+  refused("amqp://h?heartbeat=-1", "heartbeat takes a number from 0 to 65535")
+  refused("amqp://h?heartbeat", "heartbeat takes")
+  refused("amqp://h?connection_timeout=0", "connection_timeout")
+  refused("amqp://h?channel_max=70000", "channel_max")
+  refused("amqp://h?frame_max=100", "frame_max")
+  refused("amqp://h?auth_mechanism=kerberos", "plain, amqplain or external")
+  refused("amqp://h?ssl=true", "no setting named ssl")
+  refused("amqps://h?certfile=c.pem", "both certfile and keyfile")
+  refused("amqps://h?keyfile=k.pem", "both certfile and keyfile")
+  refused("amqp://h?cacertfile=ca.pem", "need TLS")
+  refused("amqps://h?auth_mechanism=external", "client certificate")
+}
+
+fn test_hiding_the_password() {
+  assert_eq(rabbitmq.visible("amqp://ana:pw@host/x"), "amqp://ana:***@host/x")
+  assert_eq(rabbitmq.visible("amqp://ana@host"), "amqp://ana@host")
+  assert_eq(rabbitmq.visible("amqp://host"), "amqp://host")
+  assert_eq(rabbitmq.visible("not an address @ all"), "not an address @ all")
+}
+
+fn test_hex_digits() {
+  assert_eq(rabbitmq.hex_digit(48), 0)
+  assert_eq(rabbitmq.hex_digit(102), 15)
+  assert_eq(rabbitmq.hex_digit(70), 15)
+  assert_eq(rabbitmq.hex_digit(71), -1)
+}

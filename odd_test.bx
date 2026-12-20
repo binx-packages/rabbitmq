@@ -1,0 +1,936 @@
+/*
+  What a healthy RabbitMQ rarely does, played by pretend servers: odd
+  openings, broken frames, notices, a server that goes silent or stops
+  reading. Each test has its own port.
+*/
+
+import net
+import rabbitmq
+import time
+
+// ================================================================ the pretend server
+
+// The client's connection and what it sent that wasn't read yet.
+type Wire {
+  c: net.Conn
+  buf: Bytes
+}
+
+type Got {
+  f: rabbitmq.Frame
+  w: Wire
+}
+
+fn listen(port: Int) -> net.Listener {
+  net.listen(port) ?? panic("port {port} is taken")
+}
+
+fn empty() -> Bytes {
+  "".to_bytes()
+}
+
+fn bytes(list: List[Int]) -> Bytes {
+  Bytes.from_list(list) ?? empty()
+}
+
+// More of what the client sent: none once it closed or went quiet.
+fn more(w: Wire) -> Wire? {
+  var x = w
+  match w.c.read_bytes_within(5_000) {
+    ok(got) -> {
+      match got {
+        some(b) -> x.buf = x.buf + b
+        none -> return none
+      }
+    }
+    err(_) -> return none
+  }
+  x
+}
+
+// The client's next frame.
+fn frame_of(w: Wire) -> Got? {
+  var x = w
+  while true {
+    if x.buf.len() >= 7 {
+      let size = x.buf.uint32_be(3)
+      if x.buf.len() >= size + 8 {
+        let f = rabbitmq.Frame(x.buf.byte(0), x.buf.uint16_be(1), x.buf.slice(7, 7 + size))
+        x.buf = x.buf.slice(size + 8, x.buf.len())
+        return Got(f, x)
+      }
+    }
+    match more(x) {
+      some(y) -> x = y
+      none -> return none
+    }
+  }
+}
+
+// The client's next `class`.`m` method (what comes before is skipped).
+fn wait_for(w: Wire, class: Int, m: Int) -> Got {
+  var x = w
+  while true {
+    match frame_of(x) {
+      some(g) -> {
+        let p = g.f.payload
+        if g.f.kind == 1 and p.len() >= 4 and p.uint16_be(0) == class and p.uint16_be(2) == m {
+          return g
+        }
+        x = g.w
+      }
+      none -> panic("the client never sent {class}.{m}")
+    }
+  }
+}
+
+fn send(w: Wire, ch: Int, class: Int, m: Int, args: Bytes) {
+  let _ = w.c.write_bytes(rabbitmq.method_frame(ch, class, m, args))
+}
+
+fn raw(w: Wire, b: Bytes) {
+  let _ = w.c.write_bytes(b)
+}
+
+fn start_args(mechanisms: String) -> Bytes {
+  let props = rabbitmq.encode_table({"product": rabbitmq.text("Pretend"), "version": rabbitmq.text("4.9.9")}) ?? empty()
+  rabbitmq.octet(0) + rabbitmq.octet(9) + props + rabbitmq.longstr(mechanisms.to_bytes()) + rabbitmq.longstr("en_US".to_bytes())
+}
+
+// Accepts the client and reads its protocol header.
+fn greeted(l: net.Listener) -> Wire {
+  let c = l.accept() ?? panic("no client")
+  var w = Wire(c, empty())
+  while w.buf.len() < 8 {
+    w = more(w) ?? panic("no protocol header")
+  }
+  w.buf = w.buf.slice(8, w.buf.len())
+  w
+}
+
+// A whole opening, with heartbeats every `hb` seconds (0: none).
+fn opened(l: net.Listener, hb: Int) -> Wire {
+  var w = greeted(l)
+  send(w, 0, 10, 10, start_args("PLAIN AMQPLAIN"))
+  w = wait_for(w, 10, 11).w
+  send(w, 0, 10, 30, rabbitmq.short(2047) + rabbitmq.long(131072) + rabbitmq.short(hb))
+  w = wait_for(w, 10, 31).w
+  w = wait_for(w, 10, 40).w
+  send(w, 0, 10, 41, rabbitmq.shortstr(""))
+  w
+}
+
+// ...and channel 1 opened.
+fn with_channel(l: net.Listener) -> Wire {
+  var w = opened(l, 0)
+  w = wait_for(w, 20, 10).w
+  send(w, 1, 20, 11, rabbitmq.longstr(empty()))
+  w
+}
+
+// Reads until the client closes (or goes quiet), then closes.
+fn drain(w: Wire) {
+  var x = w
+  while true {
+    match more(x) {
+      some(y) -> x = y
+      none -> {
+        x.c.close()
+        return
+      }
+    }
+  }
+}
+
+fn client(port: Int, settings: String) -> rabbitmq.Conn {
+  rabbitmq.connect("amqp://binx:pw@127.0.0.1:{port}/?heartbeat=0&connection_timeout=3000{settings}") catch e {
+    panic(e.message)
+  }
+}
+
+fn refused(port: Int, settings: String) -> Error {
+  match rabbitmq.connect("amqp://binx:pw@127.0.0.1:{port}/?heartbeat=0&connection_timeout=3000{settings}") {
+    ok(_) -> panic("connected")
+    err(e) -> e
+  }
+}
+
+fn failure(r: !) -> Error {
+  match r {
+    ok -> panic("it worked")
+    err(e) -> e
+  }
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Forbidden -> "Forbidden"
+    Unauthorized -> "Unauthorized"
+    NotFound -> "NotFound"
+    Conflict -> "Conflict"
+    Invalid -> "Invalid"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+// The connection's end, as its events say.
+fn closed_why(events: Channel[rabbitmq.Event]) -> String {
+  while true {
+    match events.receive_within(5_000) {
+      some(ev) -> {
+        match ev {
+          Closed(why) -> return why
+          _ -> {}
+        }
+      }
+      none -> panic("no Closed event")
+    }
+  }
+}
+
+// ================================================================ opening
+
+fn another_protocol(l: net.Listener) {
+  let w = greeted(l)
+  raw(w, bytes([65, 77, 81, 80, 0, 1, 0, 0]))
+  drain(w)
+}
+
+fn test_a_server_that_speaks_another_amqp() {
+  let l = listen(25701)
+  spawn another_protocol(l)
+  let e = refused(25701, "")
+  assert_eq(e.message.contains("speaks AMQP 1-0-0"), true)
+}
+
+fn huge_opening(l: net.Listener) {
+  let w = greeted(l)
+  raw(w, bytes([1, 0, 0, 0, 30, 0, 0]))
+  drain(w)
+}
+
+fn test_a_huge_frame_while_opening() {
+  let l = listen(25702)
+  spawn huge_opening(l)
+  assert_eq(refused(25702, "").message.contains("bytes while opening"), true)
+}
+
+fn endless_opening(l: net.Listener) {
+  let w = greeted(l)
+  raw(w, bytes([8, 0, 0, 0, 0, 0, 0, 0]))
+  drain(w)
+}
+
+fn test_a_frame_without_its_end_while_opening() {
+  let l = listen(25703)
+  spawn endless_opening(l)
+  assert_eq(refused(25703, "").message.contains("without its end byte"), true)
+}
+
+fn heartbeat_first(l: net.Listener) {
+  let w = greeted(l)
+  raw(w, rabbitmq.frame(8, 0, empty()))
+  send(w, 0, 10, 10, start_args("PLAIN"))
+  var x = wait_for(w, 10, 11).w
+  send(x, 0, 10, 30, rabbitmq.short(0) + rabbitmq.long(0) + rabbitmq.short(0))
+  x = wait_for(x, 10, 40).w
+  send(x, 0, 10, 41, rabbitmq.shortstr(""))
+  x = wait_for(x, 10, 50).w
+  send(x, 0, 10, 51, empty())
+  drain(x)
+}
+
+fn test_a_heartbeat_while_opening_and_no_limits() {
+  let l = listen(25704)
+  spawn heartbeat_first(l)
+  let conn = client(25704, "")
+  // The server set no limits: the client's.
+  assert_eq(conn.channel_max, 2047)
+  assert_eq(conn.frame_max, 131072)
+  assert_eq(conn.server_version(), "4.9.9")
+  conn.close()
+}
+
+fn hangs_up(l: net.Listener) {
+  let w = greeted(l)
+  w.c.close()
+}
+
+fn test_a_server_that_hangs_up_while_opening() {
+  let l = listen(25705)
+  spawn hangs_up(l)
+  let e = refused(25705, "")
+  assert_eq(kind(e), "Unauthorized")
+  assert_eq(e.message.contains("closed the connection while opening"), true)
+}
+
+fn challenges(l: net.Listener) {
+  var w = greeted(l)
+  send(w, 0, 10, 10, start_args("PLAIN"))
+  w = wait_for(w, 10, 11).w
+  send(w, 0, 10, 20, rabbitmq.longstr("prove it".to_bytes()))
+  drain(w)
+}
+
+fn test_a_login_challenge() {
+  let l = listen(25706)
+  spawn challenges(l)
+  let e = refused(25706, "")
+  assert_eq(kind(e), "Invalid")
+  assert_eq(e.message.contains("connection.secure"), true)
+}
+
+fn out_of_order(l: net.Listener) {
+  let w = greeted(l)
+  send(w, 0, 10, 30, rabbitmq.short(0) + rabbitmq.long(0) + rabbitmq.short(0))
+  drain(w)
+}
+
+fn test_a_server_out_of_order() {
+  let l = listen(25707)
+  spawn out_of_order(l)
+  assert_eq(refused(25707, "").message.contains("something other than 10.10"), true)
+}
+
+fn unreadable_start(l: net.Listener) {
+  let w = greeted(l)
+  send(w, 0, 10, 10, bytes([0, 9, 0, 0, 0, 50]))
+  drain(w)
+}
+
+fn test_a_start_that_cant_be_read() {
+  let l = listen(25708)
+  spawn unreadable_start(l)
+  assert_eq(refused(25708, "").message.contains("connection.start can't be read"), true)
+}
+
+fn plain_only(l: net.Listener) {
+  let w = greeted(l)
+  send(w, 0, 10, 10, start_args("PLAIN"))
+  drain(w)
+}
+
+fn test_a_login_the_server_doesnt_offer() {
+  let l = listen(25709)
+  spawn plain_only(l)
+  let e = refused(25709, "&auth_mechanism=amqplain")
+  assert_eq(kind(e), "Invalid")
+  assert_eq(e.message.contains("doesn't offer the AMQPLAIN login"), true)
+}
+
+fn silent(l: net.Listener) {
+  let w = greeted(l)
+  time.sleep(1_500)
+  w.c.close()
+}
+
+fn test_a_server_that_never_answers() {
+  let l = listen(25710)
+  spawn silent(l)
+  let e = refused(25710, "&connection_timeout=300")
+  assert_eq(kind(e), "Unavailable")
+  assert_eq(e.message.contains("opening the connection"), true)
+}
+
+fn not_allowed(l: net.Listener) {
+  var w = greeted(l)
+  send(w, 0, 10, 10, start_args("PLAIN"))
+  w = wait_for(w, 10, 11).w
+  send(w, 0, 10, 30, rabbitmq.short(0) + rabbitmq.long(0) + rabbitmq.short(0))
+  w = wait_for(w, 10, 40).w
+  send(w, 0, 10, 50, rabbitmq.short(530) + rabbitmq.shortstr("NOT_ALLOWED - no access") + rabbitmq.short(10) + rabbitmq.short(40))
+  drain(w)
+}
+
+fn test_a_refused_virtual_host() {
+  let l = listen(25711)
+  spawn not_allowed(l)
+  let e = refused(25711, "")
+  assert_eq(kind(e), "Forbidden")
+  assert_eq(e.fields["method_id"] ?? "", "40")
+}
+
+// ================================================================ after opening
+
+fn forced(l: net.Listener) {
+  var w = with_channel(l)
+  w = wait_for(w, 50, 10).w
+  w = wait_for(w, 10, 70).w
+  send(w, 0, 10, 50, rabbitmq.short(320) + rabbitmq.shortstr("CONNECTION_FORCED - shutdown") + rabbitmq.short(0) + rabbitmq.short(0))
+  w = wait_for(w, 10, 51).w
+  drain(w)
+}
+
+fn declare_in(ch: rabbitmq.Ch, out: Channel[Error]) {
+  match ch.declare_queue("work", rabbitmq.queue()) {
+    ok(_) -> panic("declared")
+    err(e) -> out.send(e)
+  }
+}
+
+fn test_the_server_closes_the_connection() -> ! {
+  let l = listen(25712)
+  spawn forced(l)
+  let conn = client(25712, "")
+  let ch = conn.channel()?
+  let events = conn.events()?
+  let out: Channel[Error] = channel()
+  spawn declare_in(ch, out)
+  // Waiting on channel 0 too.
+  time.sleep(100)
+  let e = failure(conn.update_secret("new", "rotation"))
+  assert_eq(kind(e), "Unavailable")
+  assert_eq(e.fields["code"] ?? "", "320")
+  let d = out.receive() ?? panic("no failure")
+  assert_eq(d.fields["code"] ?? "", "320")
+  assert_eq(closed_why(events), "CONNECTION_FORCED - shutdown")
+}
+
+fn vanishes(l: net.Listener) {
+  let w = with_channel(l)
+  time.sleep(100)
+  w.c.close()
+}
+
+fn test_a_server_that_vanishes() -> ! {
+  let l = listen(25713)
+  spawn vanishes(l)
+  let conn = client(25713, "")
+  let ch = conn.channel()?
+  let events = conn.events()?
+  assert_eq(closed_why(events), "the server closed the connection")
+  assert_eq(conn.is_closed(), true)
+  // Everything fails at once now.
+  match conn.channel() {
+    ok(_) -> panic("a channel")
+    err(e) -> assert_eq(e.fields["closed"] ?? "", "yes")
+  }
+  match ch.declare_queue("q", rabbitmq.queue()) {
+    ok(_) -> panic("declared")
+    err(e) -> assert_eq(e.fields["closed"] ?? "", "yes")
+  }
+  match ch.consume("q", rabbitmq.consuming().auto_ack()) {
+    ok(_) -> panic("consumed")
+    err(e) -> assert_eq(e.fields["closed"] ?? "", "yes")
+  }
+  assert_eq(failure(ch.publish("", "q", rabbitmq.message("x"))).fields["closed"] ?? "", "yes")
+  assert_eq(failure(ch.wait_confirms()).fields["closed"] ?? "", "yes")
+  match ch.events() {
+    ok(_) -> panic("events")
+    err(e) -> assert_eq(e.fields["closed"] ?? "", "yes")
+  }
+  // Closing a closed connection does nothing.
+  conn.close()
+}
+
+fn notices(l: net.Listener) {
+  let w = with_channel(l)
+  time.sleep(100)
+  send(w, 0, 10, 60, rabbitmq.shortstr("low on memory"))
+  send(w, 0, 10, 61, empty())
+  send(w, 1, 20, 20, rabbitmq.octet(0))
+  let x = wait_for(w, 20, 21).w
+  // A frame for a channel that isn't open: ignored.
+  send(x, 9, 20, 11, rabbitmq.longstr(empty()))
+  drain(x)
+}
+
+fn test_notices() -> ! {
+  let l = listen(25714)
+  spawn notices(l)
+  let conn = client(25714, "")
+  let conn_events = conn.events()?
+  // A listener nobody reads any more: the connection forgets it.
+  let forgotten = conn.events()?
+  forgotten.close()
+  let ch = conn.channel()?
+  let ch_events = ch.events()?
+  match conn_events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Blocked(why) -> assert_eq(why, "low on memory")
+        _ -> panic("not Blocked")
+      }
+    }
+    none -> panic("no Blocked")
+  }
+  match conn_events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Unblocked -> {}
+        _ -> panic("not Unblocked")
+      }
+    }
+    none -> panic("no Unblocked")
+  }
+  match ch_events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Flow(active) -> assert_eq(active, false)
+        _ -> panic("not Flow")
+      }
+    }
+    none -> panic("no Flow")
+  }
+  conn.close()
+}
+
+fn cancels(l: net.Listener) {
+  var w = with_channel(l)
+  w = wait_for(w, 60, 10).w
+  send(w, 1, 60, 11, empty())
+  let g = wait_for(w, 60, 20)
+  w = g.w
+  let q = rabbitmq.str_at(g.f.payload, 6)
+  let tag = rabbitmq.str_at(g.f.payload, q.next).s
+  send(w, 1, 60, 21, rabbitmq.shortstr(tag))
+  // Cancelled by the server, which wants an answer (no-wait off).
+  send(w, 1, 60, 30, rabbitmq.shortstr(tag) + rabbitmq.octet(0))
+  w = wait_for(w, 60, 31).w
+  drain(w)
+}
+
+fn test_the_server_cancels_and_waits_for_an_answer() -> ! {
+  let l = listen(25715)
+  spawn cancels(l)
+  let conn = client(25715, "")
+  let ch = conn.channel()?
+  let events = ch.events()?
+  let c = ch.consume("work", rabbitmq.consuming())?
+  match events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Cancelled(tag) -> assert_eq(tag, c.tag)
+        _ -> panic("not Cancelled")
+      }
+    }
+    none -> panic("no event")
+  }
+  match c.next() {
+    some(_) -> panic("a message after the end")
+    none -> {}
+  }
+  conn.close()
+}
+
+fn two_at_once(l: net.Listener) {
+  var w = with_channel(l)
+  w = wait_for(w, 50, 10).w
+  w = wait_for(w, 50, 10).w
+  send(w, 1, 50, 11, rabbitmq.shortstr("first") + rabbitmq.long(1) + rabbitmq.long(0))
+  send(w, 1, 50, 11, rabbitmq.shortstr("second") + rabbitmq.long(2) + rabbitmq.long(0))
+  drain(w)
+}
+
+fn declare_named(ch: rabbitmq.Ch, out: Channel[Int]) {
+  match ch.declare_queue("q", rabbitmq.queue()) {
+    ok(q) -> out.send(q.messages)
+    err(e) -> panic(e.message)
+  }
+}
+
+fn test_two_calls_waiting_on_one_channel() -> ! {
+  let l = listen(25716)
+  spawn two_at_once(l)
+  let conn = client(25716, "")
+  let ch = conn.channel()?
+  let out: Channel[Int] = channel()
+  spawn declare_named(ch, out)
+  spawn declare_named(ch, out)
+  let a = out.receive() ?? 0
+  let b = out.receive() ?? 0
+  assert_eq(a + b, 3)
+  conn.close()
+}
+
+fn wrong_answer(l: net.Listener) {
+  var w = with_channel(l)
+  w = wait_for(w, 50, 10).w
+  send(w, 1, 50, 31, rabbitmq.long(0))
+  drain(w)
+}
+
+fn test_a_wrong_answer() -> ! {
+  let l = listen(25717)
+  spawn wrong_answer(l)
+  let conn = client(25717, "")
+  let ch = conn.channel()?
+  match ch.declare_queue("q", rabbitmq.queue()) {
+    ok(_) -> panic("declared")
+    err(e) -> assert_eq(e.message.contains("answered 50.31 to a call that expected 50.11"), true)
+  }
+  conn.close()
+}
+
+// ------------------------------------------------ broken frames
+
+// After opening a channel, the server sends `bad`; the client must close
+// the connection with UNEXPECTED_FRAME.
+fn sends_bad(l: net.Listener, bad: Bytes) {
+  let w = with_channel(l)
+  raw(w, bad)
+  let x = wait_for(w, 10, 50)
+  assert_eq(rabbitmq.u16(x.f.payload, 4), 505)
+  drain(x.w)
+}
+
+fn broken_by(port: Int, bad: Bytes) -> String {
+  let l = listen(port)
+  spawn sends_bad(l, bad)
+  let conn = client(port, "")
+  let events = conn.events() ?? panic("no events")
+  let _ = conn.channel() ?? panic("no channel")
+  closed_why(events)
+}
+
+fn test_a_frame_of_unknown_type() {
+  assert_eq(broken_by(25720, rabbitmq.frame(9, 1, empty())), "rabbitmq: a frame of unknown type 9")
+}
+
+fn test_a_body_on_channel_zero() {
+  assert_eq(broken_by(25721, rabbitmq.frame(3, 0, "x".to_bytes())), "rabbitmq: a frame on channel 0 that isn't a method")
+}
+
+fn test_an_unasked_answer_on_channel_zero() {
+  assert_eq(broken_by(25722, rabbitmq.method_frame(0, 10, 71, empty())), "rabbitmq: an answer nobody asked for on channel 0 (10.71)")
+}
+
+fn test_a_method_too_short() {
+  assert_eq(broken_by(25723, rabbitmq.frame(1, 1, bytes([0, 50]))), "rabbitmq: a method frame too short to read")
+}
+
+fn test_an_unasked_answer() {
+  assert_eq(broken_by(25724, rabbitmq.method_frame(1, 50, 11, empty())), "rabbitmq: an answer nobody asked for on channel 1 (50.11)")
+}
+
+fn test_an_unexpected_header() {
+  assert_eq(broken_by(25725, rabbitmq.frame(2, 1, bytes([0, 60, 0, 0]))), "rabbitmq: a content header nobody expected on channel 1")
+}
+
+fn deliver_args() -> Bytes {
+  rabbitmq.shortstr("tag") + rabbitmq.longlong(1) + rabbitmq.octet(0) + rabbitmq.shortstr("") + rabbitmq.shortstr("q")
+}
+
+fn test_a_header_that_cant_be_read() {
+  let bad = rabbitmq.method_frame(1, 60, 60, deliver_args()) + rabbitmq.frame(2, 1, bytes([0, 60, 0]))
+  assert_eq(broken_by(25726, bad), "rabbitmq: a content header that can't be read")
+}
+
+fn test_an_unexpected_body() {
+  assert_eq(broken_by(25727, rabbitmq.frame(3, 1, "x".to_bytes())), "rabbitmq: a body nobody expected on channel 1")
+}
+
+fn header(size: Int) -> Bytes {
+  rabbitmq.frame(2, 1, rabbitmq.short(60) + rabbitmq.short(0) + rabbitmq.longlong(size) + rabbitmq.short(0))
+}
+
+fn test_a_body_longer_than_its_header() {
+  let bad = rabbitmq.method_frame(1, 60, 60, deliver_args()) + header(2) + rabbitmq.frame(3, 1, "abc".to_bytes())
+  assert_eq(broken_by(25728, bad), "rabbitmq: a message longer than its header said")
+}
+
+fn test_an_unasked_message() {
+  let bad = rabbitmq.method_frame(1, 60, 71, rabbitmq.longlong(1) + rabbitmq.octet(0) + rabbitmq.shortstr("") + rabbitmq.shortstr("q") + rabbitmq.long(0)) + header(0)
+  assert_eq(broken_by(25729, bad), "rabbitmq: a message nobody asked for on channel 1")
+}
+
+// The reader's own checks: the connection just ends.
+fn sends_then_waits(l: net.Listener, bad: Bytes) {
+  let w = with_channel(l)
+  raw(w, bad)
+  drain(w)
+}
+
+fn ended_by(port: Int, bad: Bytes) -> String {
+  let l = listen(port)
+  spawn sends_then_waits(l, bad)
+  let conn = client(port, "")
+  let events = conn.events() ?? panic("no events")
+  let _ = conn.channel() ?? panic("no channel")
+  closed_why(events)
+}
+
+fn test_a_frame_too_big() {
+  assert_eq(ended_by(25730, bytes([1, 0, 1, 0, 3, 13, 64])), "rabbitmq: a frame of 200000 bytes, more than the 131080 agreed")
+}
+
+fn test_a_frame_without_its_end() {
+  assert_eq(ended_by(25731, bytes([8, 0, 0, 0, 0, 0, 0, 0])), "rabbitmq: a frame without its end byte")
+}
+
+// ------------------------------------------------ time
+
+fn quiet(l: net.Listener) {
+  let w = opened(l, 1)
+  // Reads the client's heartbeats, says nothing.
+  drain(w)
+}
+
+fn test_a_server_without_heartbeats() -> ! {
+  let l = listen(25732)
+  spawn quiet(l)
+  let conn = rabbitmq.connect("amqp://binx:pw@127.0.0.1:25732/?heartbeat=1")?
+  let events = conn.events()?
+  assert_eq(closed_why(events), "no heartbeat from the server in 2 seconds")
+}
+
+fn never_closes(l: net.Listener) {
+  let w = opened(l, 0)
+  let x = wait_for(w, 10, 50)
+  // No close-ok: the client gives up after 5 s.
+  time.sleep(7_000)
+  x.w.c.close()
+}
+
+fn test_a_close_never_answered() {
+  let l = listen(25733)
+  spawn never_closes(l)
+  let conn = client(25733, "")
+  let start = time.now_ms()
+  conn.close()
+  let took = time.now_ms() - start
+  assert_eq(took >= 4_500 and took < 7_000, true)
+  assert_eq(conn.is_closed(), true)
+}
+
+fn closes_politely(l: net.Listener) {
+  let w = opened(l, 1)
+  let x = wait_for(w, 10, 50)
+  send(x.w, 0, 10, 51, empty())
+  drain(x.w)
+}
+
+fn test_a_late_tick_writes_nothing() {
+  let l = listen(25734)
+  spawn closes_politely(l)
+  let conn = rabbitmq.connect("amqp://binx:pw@127.0.0.1:25734/?heartbeat=1") catch e { panic(e.message) }
+  conn.close()
+  // The close's 5 s timer fires after the end: nothing is written.
+  time.sleep(5_300)
+  assert_eq(conn.is_closed(), true)
+}
+
+// The server stops reading: the client's process is stuck writing.
+fn stops_reading(l: net.Listener, done: Channel[Bool]) {
+  var w = with_channel(l)
+  w = wait_for(w, 85, 10).w
+  send(w, 1, 85, 11, empty())
+  let _ = done.receive()
+  // Closing with unread data resets the connection.
+  w.c.close()
+}
+
+fn publish_big(ch: rabbitmq.Ch, body: Bytes, out: Channel[String]) {
+  match ch.publish("", "q", rabbitmq.message_bytes(body)) {
+    ok -> out.send("published")
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn test_a_server_that_stops_reading() -> ! {
+  let l = listen(25735)
+  let done: Channel[Bool] = channel()
+  spawn stops_reading(l, done)
+  let conn = client(25735, "")
+  let ch = conn.channel()?
+  ch.confirm()?
+  var body = "0123456789abcdef".to_bytes()
+  while body.len() < 32_000_000 {
+    body = body + body
+  }
+  let out: Channel[String] = channel()
+  spawn publish_big(ch, body, out)
+  time.sleep(500)
+  // Everything else waits for the stuck process: each gives up in time.
+  let quick = rabbitmq.Ch(conn.with_timeout(300), ch.id, false)
+  assert_eq(failure(quick.ack(1, false)).fields["timeout"] ?? "", "yes")
+  assert_eq(failure(quick.wait_confirms()).fields["timeout"] ?? "", "yes")
+  match quick.declare_queue("q", rabbitmq.queue()) {
+    ok(_) -> panic("declared")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+  assert_eq(conn.with_timeout(300).is_closed(), true)
+  done.send(true)
+  let said = out.receive_within(5_000) ?? "nothing"
+  assert_eq(said.contains("broke while writing"), true)
+}
+
+// ================================================================ recovery
+
+// The client's frames until it has sent each of `wanted` (class, method), in any order.
+fn wait_all(w: Wire, wanted: List[Int]) -> Wire {
+  var x = w
+  var left = wanted
+  while left.len() > 0 {
+    match frame_of(x) {
+      some(g) -> {
+        x = g.w
+        let p = g.f.payload
+        if g.f.kind == 1 and p.len() >= 4 {
+          let id = p.uint16_be(0) * 1000 + p.uint16_be(2)
+          var rest: List[Int] = []
+          for n in left {
+            if n != id {
+              rest.push(n)
+            }
+          }
+          left = rest
+        }
+      }
+      none -> panic("the client never sent all of what was waited for ({left.len()} left)")
+    }
+  }
+  x
+}
+
+// A recovery's setting up again: channel 1 for the topology (nothing to
+// declare), then the program's channel 1 with confirms.
+fn set_up_again(l: net.Listener) -> Wire {
+  var w = opened(l, 0)
+  w = wait_for(w, 20, 10).w
+  send(w, 1, 20, 11, rabbitmq.longstr(empty()))
+  w = wait_for(w, 20, 40).w
+  send(w, 1, 20, 41, empty())
+  w = wait_for(w, 20, 10).w
+  send(w, 1, 20, 11, rabbitmq.longstr(empty()))
+  w = wait_for(w, 85, 10).w
+  send(w, 1, 85, 11, empty())
+  w
+}
+
+fn answers_close(w: Wire) {
+  let x = wait_for(w, 10, 50).w
+  send(x, 0, 10, 51, empty())
+  drain(x)
+}
+
+fn pending_at_the_drop(l: net.Listener) {
+  // 1: a nack for the first message, nothing for the second; a declare
+  // and an update-secret never answered; then the connection is lost.
+  var w = opened(l, 0)
+  w = wait_for(w, 20, 10).w
+  send(w, 1, 20, 11, rabbitmq.longstr(empty()))
+  w = wait_for(w, 85, 10).w
+  send(w, 1, 85, 11, empty())
+  w = wait_for(w, 60, 40).w
+  send(w, 1, 60, 120, rabbitmq.longlong(1) + rabbitmq.octet(0))
+  w = wait_for(w, 60, 40).w
+  w = wait_all(w, [50010, 10070])
+  w.c.close()
+
+  // 2: lost again while setting up: the client tries once more.
+  var v = opened(l, 0)
+  v = wait_for(v, 20, 10).w
+  v.c.close()
+
+  // 3: set up again; lost again when the client publishes.
+  v = set_up_again(l)
+  v = wait_for(v, 60, 40).w
+  v.c.close()
+
+  // 4: set up again, until the client closes.
+  answers_close(set_up_again(l))
+}
+
+fn declare_and_say(ch: rabbitmq.Ch, out: Channel[String]) {
+  match ch.declare_queue("q", rabbitmq.queue()) {
+    ok(_) -> out.send("declared")
+    err(e) -> out.send(e.fields["recovering"] ?? "no")
+  }
+}
+
+fn update_and_say(conn: rabbitmq.Conn, out: Channel[String]) {
+  match conn.update_secret("new", "rotation") {
+    ok -> out.send("updated")
+    err(e) -> out.send(e.fields["recovering"] ?? "no")
+  }
+}
+
+fn confirms_and_say(ch: rabbitmq.Ch, out: Channel[String]) {
+  match ch.wait_confirms() {
+    ok -> out.send("confirmed")
+    err(e) -> out.send(e.fields["recovering"] ?? "no")
+  }
+}
+
+fn event_name(events: Channel[rabbitmq.Event]) -> String {
+  match events.receive_within(10_000) {
+    some(e) -> match e {
+      Recovering(why) -> "recovering: {why}"
+      Recovered -> "recovered"
+      Closed(why) -> "closed: {why}"
+      _ -> event_name(events)
+    }
+    none -> "nothing"
+  }
+}
+
+fn test_what_was_pending_when_the_connection_was_lost() -> ! {
+  let l = listen(25740)
+  spawn pending_at_the_drop(l)
+  let conn = client(25740, "&recover=true&recover_delay=50")
+  let events = conn.events()?
+  let ch = conn.channel()?
+  ch.confirm()?
+  let refused = ch.publish_later("", "q", rabbitmq.message("one"))?
+  let unanswered = ch.publish_later("", "q", rabbitmq.message("two"))?
+  let said: Channel[String] = channel()
+  spawn declare_and_say(ch, said)
+  spawn update_and_say(conn, said)
+  spawn confirms_and_say(ch, said)
+
+  assert_eq(event_name(events), "recovering: the server closed the connection")
+  // What waited fails, saying the connection is being recovered.
+  assert_eq(said.receive_within(5_000) ?? "", "yes")
+  assert_eq(said.receive_within(5_000) ?? "", "yes")
+  assert_eq(said.receive_within(5_000) ?? "", "yes")
+  assert_eq(event_name(events), "recovered")
+
+  // The confirms from before: one refused, one that never came.
+  assert_eq(failure(refused.wait()).fields["nack"] ?? "", "yes")
+  assert_eq(failure(unanswered.wait()).fields["recovered"] ?? "", "yes")
+
+  // Lost again: numbers from two recoveries ago are lost too.
+  ch.publish("", "q", rabbitmq.message("three"))?
+  assert_eq(event_name(events).starts_with("recovering"), true)
+  assert_eq(event_name(events), "recovered")
+  assert_eq(failure(unanswered.wait()).fields["recovered"] ?? "", "yes")
+  conn.close()
+}
+
+// The server stops reading, then resets the connection: the message
+// being written is lost, and its sender told to send it again.
+fn stops_reading_then_returns(l: net.Listener, done: Channel[Bool]) {
+  var w = with_channel(l)
+  w = wait_for(w, 85, 10).w
+  send(w, 1, 85, 11, empty())
+  let _ = done.receive()
+  w.c.close()
+  answers_close(set_up_again(l))
+}
+
+fn test_a_message_lost_while_writing_is_sent_again() -> ! {
+  let l = listen(25741)
+  let done: Channel[Bool] = channel()
+  spawn stops_reading_then_returns(l, done)
+  let conn = client(25741, "&recover=true&recover_delay=50")
+  let events = conn.events()?
+  let ch = conn.channel()?
+  ch.confirm()?
+  assert_eq(kind(failure(ch.ack(-1, false))), "Invalid")
+  var body = "0123456789abcdef".to_bytes()
+  while body.len() < 32_000_000 {
+    body = body + body
+  }
+  let out: Channel[String] = channel()
+  spawn publish_big(ch, body, out)
+  time.sleep(500)
+  done.send(true)
+  let said = out.receive_within(10_000) ?? "nothing"
+  assert_eq(said.contains("send it again"), true)
+  assert_eq(event_name(events).starts_with("recovering"), true)
+  assert_eq(event_name(events), "recovered")
+  conn.close()
+}

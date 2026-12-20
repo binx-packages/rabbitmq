@@ -1,0 +1,75 @@
+// RabbitMQ over TLS: run with ./test.sh (its TLS port uses testdata's
+// certificates).
+
+import rabbitmq
+
+fn secure(settings: String) -> String {
+  "amqps://binx:binx-secret@127.0.0.1:55671/?cacertfile=testdata/ca.pem{settings}"
+}
+
+fn test_over_tls() -> ! {
+  let conn = rabbitmq.connect(secure(""))?
+  let ch = conn.channel()?
+  let q = ch.declare_queue("", rabbitmq.queue().exclusive())?.name
+  // A reader process and this one share the encrypted connection.
+  let c = ch.consume(q, rabbitmq.consuming().prefetch(50))?
+  for i in 0..500 {
+    ch.publish("", q, rabbitmq.message("order {i}"))?
+  }
+  for i in 0..500 {
+    match c.next_within(5_000)? {
+      some(d) -> {
+        assert_eq(d.text(), "order {i}")
+        d.ack()?
+      }
+      none -> panic("message {i} never came")
+    }
+  }
+  conn.close()
+}
+
+fn test_a_big_message_over_tls() -> ! {
+  let conn = rabbitmq.connect(secure(""))?
+  let ch = conn.channel()?
+  let q = ch.declare_queue("", rabbitmq.queue().exclusive())?.name
+  var body = "Quebec. ".to_bytes()
+  while body.len() < 4_000_000 {
+    body = body + body
+  }
+  ch.publish_confirmed("", q, rabbitmq.message_bytes(body))?
+  match ch.get(q, true)? {
+    some(d) -> assert_eq(d.body.len(), body.len())
+    none -> panic("nothing came")
+  }
+  conn.close()
+}
+
+fn test_the_name_checked_is_said_without_heartbeats() -> ! {
+  let conn = rabbitmq.connect(secure("&server_name_indication=localhost&heartbeat=0"))?
+  let ch = conn.channel()?
+  let _ = ch.declare_queue("", rabbitmq.queue().exclusive())?
+  conn.close()
+}
+
+fn test_a_server_signed_by_a_stranger() {
+  match rabbitmq.connect("amqps://binx:binx-secret@127.0.0.1:55671/?cacertfile=testdata/stranger-ca.pem") {
+    ok(_) -> panic("an untrusted server was trusted")
+    err(e) -> {
+      assert_eq(e.message.contains("TLS"), true)
+      assert_eq(e.message.contains("binx-secret"), false)
+    }
+  }
+}
+
+fn test_logging_in_with_a_certificate() -> ! {
+  let conn = rabbitmq.connect("amqps://127.0.0.1:55671/?cacertfile=testdata/ca.pem&certfile=testdata/client.pem&keyfile=testdata/client.key&auth_mechanism=external")?
+  let ch = conn.channel()?
+  let _ = ch.declare_queue("", rabbitmq.queue().exclusive())?
+  conn.close()
+}
+
+fn test_a_certificate_and_a_password() -> ! {
+  // A client certificate given, but logging in with the password.
+  let conn = rabbitmq.connect(secure("&certfile=testdata/client.pem&keyfile=testdata/client.key"))?
+  conn.close()
+}

@@ -1,0 +1,447 @@
+// AMQP's wire format: values, tables, properties, frames and floats.
+// No server needed.
+
+import math
+import rabbitmq
+import time
+
+// A value written out with its type, to compare two of them.
+fn shown(v: rabbitmq.Value) -> String {
+  match v {
+    Text(s) -> "text {s}"
+    Number(n) -> "int {n}"
+    Real(x) -> "real {x}"
+    Flag(b) -> "flag {b}"
+    Raw(b) -> "raw {b.hex()}"
+    Moment(ms) -> "moment {ms}"
+    Exact(d, s) -> "exact {d} {s}"
+    Items(list) -> {
+      var out = "items ["
+      for item in list {
+        out = out + shown(item) + "; "
+      }
+      out + "]"
+    }
+    Table(map) -> "table {shown_table(map)}"
+    Nothing -> "nothing"
+  }
+}
+
+// A table written out, its names in the order given.
+fn shown_in(map: Map[String, rabbitmq.Value], names: List[String]) -> String {
+  var out = "\{"
+  for name in names {
+    out = out + name + ": " + shown(map[name] ?? rabbitmq.Nothing) + "; "
+  }
+  out + "}"
+}
+
+fn shown_table(map: Map[String, rabbitmq.Value]) -> String {
+  shown_in(map, map.keys())
+}
+
+// Same names, and the same value under each.
+fn same_tables(a: Map[String, rabbitmq.Value], b: Map[String, rabbitmq.Value]) -> Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  for name in a.keys() {
+    if shown(a[name] ?? rabbitmq.Nothing) != shown(b[name] ?? rabbitmq.Nothing) or not b.has(name) {
+      return false
+    }
+  }
+  true
+}
+
+fn bytes(list: List[Int]) -> Bytes {
+  Bytes.from_list(list) ?? "".to_bytes()
+}
+
+// ------------------------------------------------ values
+
+fn test_values_as_text_and_numbers() {
+  assert_eq(rabbitmq.text("Montreal").text(), "Montreal")
+  assert_eq(rabbitmq.int(42).text(), "42")
+  assert_eq(rabbitmq.real(1.5).text(), "1.5")
+  assert_eq(rabbitmq.flag(true).text(), "true")
+  assert_eq(rabbitmq.raw("abc".to_bytes()).text(), "abc")
+  assert_eq(rabbitmq.raw(bytes([255])).text(), "")
+  assert_eq(rabbitmq.Moment(5000).text(), "5000")
+  assert_eq(rabbitmq.Exact(12345, 2).text(), "123.45")
+  assert_eq(rabbitmq.items([]).text(), "")
+  assert_eq(rabbitmq.int(7).int() ?? 0, 7)
+  assert_eq(rabbitmq.Moment(9).int() ?? 0, 9)
+  assert_eq(rabbitmq.text("12").int() ?? 0, 12)
+  assert_eq(rabbitmq.text("x").int() ?? -1, -1)
+  assert_eq(rabbitmq.flag(true).int() ?? -1, -1)
+}
+
+fn test_exact_decimals_as_text() {
+  assert_eq(rabbitmq.exact_text(5, 0), "5")
+  assert_eq(rabbitmq.exact_text(5, 3), "0.005")
+  assert_eq(rabbitmq.exact_text(-1999, 2), "-19.99")
+  assert_eq(rabbitmq.exact_text(100, 2), "1.00")
+}
+
+fn test_a_moment_keeps_whole_seconds() -> ! {
+  let t = time.from_unix_ms(1_766_000_000_123)
+  let back = rabbitmq.table_at(rabbitmq.encode_table({"at": rabbitmq.moment(t)})?, 0, 0)
+  assert_eq(shown_table(back.map), "\{at: moment 1766000000000; }")
+}
+
+// ------------------------------------------------ tables
+
+fn test_every_type_there_and_back() -> ! {
+  let map = {
+    "text": rabbitmq.text("café"),
+    "small": rabbitmq.int(-5),
+    "big": rabbitmq.int(9_000_000_000),
+    "low": rabbitmq.int(-9_000_000_000),
+    "real": rabbitmq.real(-2.75),
+    "yes": rabbitmq.flag(true),
+    "no": rabbitmq.flag(false),
+    "raw": rabbitmq.raw(bytes([0, 255, 7])),
+    "price": rabbitmq.Exact(-1999, 2),
+    "list": rabbitmq.items([rabbitmq.int(1), rabbitmq.text("two"), rabbitmq.items([])]),
+    "nested": rabbitmq.table({"city": rabbitmq.text("Quebec")}),
+    "void": rabbitmq.Nothing,
+  }
+  let encoded = rabbitmq.encode_table(map)?
+  let back = rabbitmq.table_at(encoded, 0, 0)
+  assert_eq(back.next, encoded.len())
+  assert_eq(same_tables(back.map, map), true)
+}
+
+fn test_text_that_isnt_utf8_comes_back_raw() -> ! {
+  // "S" with the byte 255: a long string that isn't text.
+  let t = rabbitmq.table_at(bytes([0, 0, 0, 8, 1, 120, 83, 0, 0, 0, 1, 255]), 0, 0)
+  assert_eq(shown_table(t.map), "\{x: raw ff; }")
+}
+
+// The types RabbitMQ may send that this client never writes.
+fn test_types_only_read() {
+  let cases = [
+    [98, 255],
+    [66, 255],
+    [115, 255, 254],
+    [85, 255, 254],
+    [117, 255, 254],
+    [105, 255, 255, 255, 255],
+    [76, 0, 0, 0, 0, 0, 0, 0, 9],
+    [102, 63, 192, 0, 0],
+    [100, 64, 9, 33, 251, 84, 68, 45, 24],
+    [120, 0, 0, 0, 1, 65],
+  ]
+  let wanted = ["int -1", "int 255", "int -2", "int -2", "int 65534", "int 4294967295", "int 9", "real 1.5", "real 3.141592653589793", "raw 41"]
+  var i = 0
+  for c in cases {
+    let v = rabbitmq.value_at(bytes(c), 0, 0)
+    assert_eq(shown(v.v), wanted[i])
+    assert_eq(v.next, c.len())
+    i += 1
+  }
+}
+
+fn test_broken_tables() {
+  // Its size runs past the end.
+  assert_eq(rabbitmq.table_at(bytes([0, 0, 0, 9, 1]), 0, 0).next > 5, true)
+  // A value runs past the table's end.
+  assert_eq(rabbitmq.table_at(bytes([0, 0, 0, 3, 1, 120, 73, 0, 0, 0, 1]), 0, 0).next > 11, true)
+  // A type nobody knows.
+  assert_eq(rabbitmq.table_at(bytes([0, 0, 0, 3, 1, 120, 63]), 0, 0).next > 7, true)
+  // Too short to have a size.
+  assert_eq(rabbitmq.table_at(bytes([0, 0]), 0, 0).next > 2, true)
+  // Nested without end.
+  assert_eq(rabbitmq.table_at(bytes([0, 0, 0, 0]), 0, 65).next > 4, true)
+  assert_eq(rabbitmq.value_at(bytes([86]), 0, 65).next > 1, true)
+  // A value with nothing after its type.
+  assert_eq(rabbitmq.value_at(bytes([]), 0, 0).next > 0, true)
+  // A list whose size runs past the end, and one whose item does.
+  assert_eq(rabbitmq.value_at(bytes([65, 0, 0, 0, 9]), 0, 0).next > 5, true)
+  assert_eq(rabbitmq.value_at(bytes([65, 0, 0, 0, 2, 73, 0]), 0, 0).next > 7, true)
+}
+
+fn test_what_a_table_refuses() {
+  var long = ""
+  while long.len() < 129 {
+    long = long + "n"
+  }
+  match rabbitmq.encode_table({long: rabbitmq.int(1)}) {
+    ok(_) -> panic("a long name was taken")
+    err(e) -> assert_eq(e.message.contains("at most 128 bytes"), true)
+  }
+  match rabbitmq.encode_table({"price": rabbitmq.Exact(10_000_000_000, 2)}) {
+    ok(_) -> panic("a big decimal was taken")
+    err(e) -> assert_eq(e.message.contains("at most 9 digits"), true)
+  }
+  match rabbitmq.encode_table({"price": rabbitmq.Exact(1, 256)}) {
+    ok(_) -> panic("a scale of 256 was taken")
+    err(_) -> {}
+  }
+  match rabbitmq.encode_table({"list": rabbitmq.items([rabbitmq.Exact(1, -1)])}) {
+    ok(_) -> panic("a negative scale in a list was taken")
+    err(_) -> {}
+  }
+  match rabbitmq.encode_table({"t": rabbitmq.table({long: rabbitmq.int(1)})}) {
+    ok(_) -> panic("a long name in a nested table was taken")
+    err(_) -> {}
+  }
+}
+
+// ------------------------------------------------ reading safely
+
+fn test_reading_past_the_end_gives_zeros() {
+  let b = bytes([1, 2])
+  assert_eq(rabbitmq.u8(b, 2), 0)
+  assert_eq(rabbitmq.u8(b, -1), 0)
+  assert_eq(rabbitmq.u16(b, 1), 0)
+  assert_eq(rabbitmq.u32(b, 0), 0)
+  assert_eq(rabbitmq.u64(b, 0), 0)
+  assert_eq(rabbitmq.str_at(bytes([5, 65]), 0).next > 2, true)
+  assert_eq(rabbitmq.lstr_at(bytes([0, 0, 0, 5, 65]), 0).next > 5, true)
+  assert_eq(rabbitmq.lstr_at(bytes([0, 0]), 0).next > 2, true)
+  assert_eq(rabbitmq.past(b, 3), true)
+  assert_eq(rabbitmq.past(b, 2), false)
+}
+
+fn test_signed_numbers() {
+  assert_eq(rabbitmq.signed(255, 8), -1)
+  assert_eq(rabbitmq.signed(127, 8), 127)
+  assert_eq(rabbitmq.signed(4294967295, 32), -1)
+}
+
+// ------------------------------------------------ properties
+
+fn test_every_property_there_and_back() -> ! {
+  var p = rabbitmq.no_props()
+  p.content_type = "application/json"
+  p.content_encoding = "gzip"
+  p.headers = {"city": rabbitmq.text("Montreal")}
+  p.delivery_mode = 2
+  p.priority = 9
+  p.correlation_id = "c-1"
+  p.reply_to = "answers"
+  p.expiration = "60000"
+  p.message_id = "m-1"
+  p.timestamp = 1_766_000_000_000
+  p.kind = "order.created"
+  p.user_id = "binx"
+  p.app_id = "shop"
+  let b = rabbitmq.encode_props(p)?
+  let back = rabbitmq.props_at(b, 0)
+  assert_eq(back.next, b.len())
+  let q = back.p
+  assert_eq(q.content_type, "application/json")
+  assert_eq(q.content_encoding, "gzip")
+  assert_eq(shown_table(q.headers), "\{city: text Montreal; }")
+  assert_eq(q.delivery_mode, 2)
+  assert_eq(q.priority, 9)
+  assert_eq(q.correlation_id, "c-1")
+  assert_eq(q.reply_to, "answers")
+  assert_eq(q.expiration, "60000")
+  assert_eq(q.message_id, "m-1")
+  assert_eq(q.timestamp, 1_766_000_000_000)
+  assert_eq(q.kind, "order.created")
+  assert_eq(q.user_id, "binx")
+  assert_eq(q.app_id, "shop")
+}
+
+fn test_no_properties_is_two_bytes() -> ! {
+  assert_eq(rabbitmq.encode_props(rabbitmq.no_props())?.hex(), "0000")
+}
+
+fn test_the_cluster_id_is_skipped() {
+  // Only bit 2 (cluster-id), with "x".
+  let back = rabbitmq.props_at(bytes([0, 4, 1, 120]), 0)
+  assert_eq(back.next, 4)
+}
+
+fn test_more_property_flags_are_refused() {
+  assert_eq(rabbitmq.props_at(bytes([0, 1]), 0).next > 2, true)
+}
+
+fn test_what_properties_refuse() {
+  var long = ""
+  while long.len() < 256 {
+    long = long + "x"
+  }
+  let fields = ["content_type", "content_encoding", "correlation_id", "reply_to", "expiration", "message_id", "kind", "user_id", "app_id"]
+  for f in fields {
+    var p = rabbitmq.no_props()
+    match f {
+      "content_type" -> p.content_type = long
+      "content_encoding" -> p.content_encoding = long
+      "correlation_id" -> p.correlation_id = long
+      "reply_to" -> p.reply_to = long
+      "expiration" -> p.expiration = long
+      "message_id" -> p.message_id = long
+      "kind" -> p.kind = long
+      "user_id" -> p.user_id = long
+      _ -> p.app_id = long
+    }
+    match rabbitmq.encode_props(p) {
+      ok(_) -> panic("a {f} of 256 bytes was taken")
+      err(e) -> assert_eq(e.message.contains("at most 255 bytes"), true)
+    }
+  }
+  var h = rabbitmq.no_props()
+  h.headers = {"p": rabbitmq.Exact(1, 300)}
+  match rabbitmq.encode_props(h) {
+    ok(_) -> panic("a bad header was taken")
+    err(_) -> {}
+  }
+}
+
+fn test_names() {
+  match rabbitmq.check_name("queue name", "a\0b") {
+    ok -> panic("a zero byte was taken")
+    err(e) -> assert_eq(e.message.contains("zero byte"), true)
+  }
+}
+
+// ------------------------------------------------ frames
+
+fn test_a_frame() {
+  assert_eq(rabbitmq.frame(8, 0, "".to_bytes()).hex(), "08000000000000ce")
+  assert_eq(rabbitmq.method_frame(3, 20, 10, "".to_bytes()).hex(), "010003000000040014000ace")
+}
+
+fn test_a_body_split_into_frames() -> ! {
+  var body = ""
+  while body.len() < 10_000 {
+    body = body + "0123456789"
+  }
+  // Frames of at most 4096 bytes: 4088 of body each, so three.
+  let out = rabbitmq.content_frames(1, rabbitmq.no_props(), body.to_bytes(), 4096)?
+  var at = 0
+  var kinds: List[Int] = []
+  var total = 0
+  while at < out.len() {
+    let size = out.uint32_be(at + 3)
+    kinds.push(out.byte(at))
+    if out.byte(at) == 3 {
+      total += size
+      assert_eq(size <= 4088, true)
+    }
+    at += size + 8
+  }
+  assert_eq(kinds.len(), 4)
+  assert_eq(total, 10_000)
+  // No limit said: 131072.
+  let one = rabbitmq.content_frames(1, rabbitmq.no_props(), body.to_bytes(), 0)?
+  assert_eq(one.len() < out.len(), true)
+  // An empty body: the header alone.
+  let bare = rabbitmq.content_frames(1, rabbitmq.no_props(), "".to_bytes(), 4096)?
+  assert_eq(bare.byte(0), 2)
+  assert_eq(bare.len(), 8 + 14)
+}
+
+fn test_flags() {
+  assert_eq(rabbitmq.flags([true, false, true]), 5)
+  assert_eq(rabbitmq.flags([]), 0)
+}
+
+// ------------------------------------------------ floats
+
+fn both_ways(x: Float) {
+  let back = rabbitmq.float64_bits(rabbitmq.float_bits(x))
+  if back != x {
+    panic("{x} came back {back}")
+  }
+}
+
+fn test_doubles_there_and_back() {
+  for x in [0.0, 1.0, -1.0, 0.1, 3.141592653589793, 1e300, -2.5e-300, 1.7976931348623157e308, 2.2250738585072014e-308, 5e-324, 1e-310, 123456.789] {
+    both_ways(x)
+  }
+  // The bits of well-known doubles, as IEEE 754 writes them.
+  assert_eq(rabbitmq.float_bits(1.0), 4607182418800017408)
+  assert_eq(rabbitmq.float_bits(-2.0), -4611686018427387904)
+  assert_eq(rabbitmq.float_bits(0.0), 0)
+}
+
+fn test_odd_doubles() {
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  let back = rabbitmq.float64_bits(rabbitmq.float_bits(nan))
+  assert_eq(back != back, true)
+  assert_eq(rabbitmq.float64_bits(rabbitmq.float_bits(inf)), inf)
+  assert_eq(rabbitmq.float64_bits(rabbitmq.float_bits(-inf)), -inf)
+  // Minus zero keeps its sign.
+  let mz = rabbitmq.float64_bits(rabbitmq.float_bits(-0.0))
+  assert_eq(1.0 / mz, -inf)
+}
+
+fn test_singles() {
+  assert_eq(rabbitmq.float32(1069547520), 1.5)
+  assert_eq(rabbitmq.float32(3217031168), -1.5)
+  assert_eq(rabbitmq.float32(2139095040), 1.0 / 0.0)
+  let nan = rabbitmq.float32(2143289344)
+  assert_eq(nan != nan, true)
+  // The smallest subnormal single.
+  assert_eq(rabbitmq.float32(1), math.pow(2.0, -149.0))
+}
+
+// ------------------------------------------------ the server's reply codes
+
+fn kind_of(code: Int) -> String {
+  let e = rabbitmq.failure(code, "TEXT", 50, 10)
+  assert_eq(e.message, "rabbitmq: TEXT")
+  assert_eq(e.fields["code"] ?? "", "{code}")
+  assert_eq(e.fields["class_id"] ?? "", "50")
+  match e.kind {
+    Forbidden -> "Forbidden"
+    NotFound -> "NotFound"
+    Conflict -> "Conflict"
+    Invalid -> "Invalid"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+fn test_reply_codes() {
+  assert_eq(kind_of(403), "Forbidden")
+  assert_eq(kind_of(530), "Forbidden")
+  assert_eq(kind_of(404), "NotFound")
+  assert_eq(kind_of(405), "Conflict")
+  assert_eq(kind_of(406), "Conflict")
+  assert_eq(kind_of(311), "Invalid")
+  assert_eq(kind_of(540), "Invalid")
+  assert_eq(kind_of(320), "Unavailable")
+  assert_eq(kind_of(506), "Unavailable")
+  assert_eq(kind_of(541), "Failed")
+  assert_eq(rabbitmq.gone("CONNECTION_FORCED", 320).fields["code"] ?? "", "320")
+  assert_eq(rabbitmq.gone("bye", 0).fields["closed"] ?? "", "yes")
+}
+
+// ------------------------------------------------ small helpers
+
+fn test_agreeing_on_limits() {
+  assert_eq(rabbitmq.pick(0, 0, 7), 7)
+  assert_eq(rabbitmq.pick(0, 10, 7), 10)
+  assert_eq(rabbitmq.pick(10, 0, 7), 10)
+  assert_eq(rabbitmq.pick(10, 20, 7), 10)
+  assert_eq(rabbitmq.pick(30, 20, 7), 20)
+}
+
+fn test_offered_logins() {
+  assert_eq(rabbitmq.offers("AMQPLAIN PLAIN", "PLAIN"), true)
+  assert_eq(rabbitmq.offers("PLAIN", "EXTERNAL"), false)
+}
+
+fn test_client_properties() -> ! {
+  var cfg = rabbitmq.parse_url("amqp://h?connection_name=orders")?
+  let p = rabbitmq.client_properties(cfg)
+  assert_eq((p["connection_name"] ?? rabbitmq.Nothing).text(), "orders")
+  assert_eq((p["product"] ?? rabbitmq.Nothing).text(), "binx-rabbitmq")
+  cfg.name = ""
+  assert_eq(rabbitmq.client_properties(cfg).has("connection_name"), false)
+}
+
+fn test_unique_names() {
+  let a = rabbitmq.unique("consumer", 1)
+  let b = rabbitmq.unique("consumer", 1)
+  assert_eq(a == b, false)
+  assert_eq(a.starts_with("binx-consumer-"), true)
+}

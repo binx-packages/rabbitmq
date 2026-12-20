@@ -1,0 +1,300 @@
+/*
+  Recovery (recover=true) against a real RabbitMQ: run with ./test.sh.
+  The management API (127.0.0.1:55673) closes the user recoverer's
+  connections, as an operator or a restart would, and changes its
+  password to keep it out.
+*/
+
+import http
+import json
+import rabbitmq
+import time
+
+/*
+  Tests run side by side: each connection gets its own name, and only
+  that connection is closed.
+*/
+fn url(name: String, settings: String) -> String {
+  "amqp://recoverer:recoverer-secret@127.0.0.1:55672/?recover=true&recover_delay=100&connection_name={name}{settings}"
+}
+
+type Listed {
+  name: String
+  user_provided_name: String?
+}
+
+fn admin() -> http.Pending {
+  http.request().with_basic_auth("binx", "binx-secret").timeout(10_000)
+}
+
+// Closes the connection named `name` (320 CONNECTION_FORCED).
+fn drop_connection(name: String) -> ! {
+  // The management API lists connections a moment after they open.
+  for i in 0..150 {
+    let r = admin().get("http://127.0.0.1:55673/api/connections?columns=name,user_provided_name")?
+    let listed: List[Listed]? = json.decode(r.body)
+    for c in listed ?? [] {
+      if (c.user_provided_name ?? "") == name {
+        let _ = admin().delete("http://127.0.0.1:55673/api/connections/{http.url_encode(c.name)}")?
+        return
+      }
+    }
+    time.sleep(100)
+  }
+  panic("the management API never listed the connection {name}")
+}
+
+fn set_password(user: String, p: String) -> ! {
+  let _ = admin().with_body("\{\"password\": \"{p}\", \"tags\": \"\"}", "application/json").send("PUT", "http://127.0.0.1:55673/api/users/{user}")?
+}
+
+// The next event that isn't a flow or blocked notice, within 15 s.
+fn next_event(events: Channel[rabbitmq.Event]) -> String {
+  match events.receive_within(15_000) {
+    some(e) -> match e {
+      Recovering(why) -> "recovering: {why}"
+      Recovered -> "recovered"
+      Closed(why) -> "closed: {why}"
+      _ -> next_event(events)
+    }
+    none -> "nothing"
+  }
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Unavailable -> "Unavailable"
+    NotFound -> "NotFound"
+    _ -> "other"
+  }
+}
+
+fn got(c: rabbitmq.Consumer) -> rabbitmq.Delivery! {
+  match c.next_within(10_000)? {
+    some(d) -> d
+    none -> panic("no message in 10 s")
+  }
+}
+
+// ------------------------------------------------ coming back
+
+fn test_everything_comes_back() -> ! {
+  let conn = rabbitmq.connect(url("rec-all", ""))?
+  let events = conn.events()?
+  let ch = conn.channel()?
+  ch.confirm()?
+  let stamp = "{time.now_ms()}"
+
+  // An exchange deleted with its last binding, and a queue named by the
+  // server, deleted with the connection: both must be declared again.
+  ch.declare_exchange("binx-rec-{stamp}", rabbitmq.exchange("topic").auto_delete())?
+  ch.declare_exchange("binx-rec-in-{stamp}", rabbitmq.exchange("fanout").auto_delete())?
+  ch.bind_exchange("binx-rec-{stamp}", "binx-rec-in-{stamp}", "", {})?
+  let q = ch.declare_queue("", rabbitmq.queue().exclusive())?.name
+  ch.bind_queue(q, "binx-rec-{stamp}", "orders.#", {})?
+  // A binding added then removed, and a queue declared then deleted:
+  // neither comes back.
+  ch.bind_queue(q, "binx-rec-{stamp}", "refunds.#", {})?
+  ch.unbind_queue(q, "binx-rec-{stamp}", "refunds.#", {})?
+  let _ = ch.declare_queue("binx-rec-gone-{stamp}", rabbitmq.queue().durable())?
+  let _ = ch.delete_queue("binx-rec-gone-{stamp}", false, false)?
+  let orders = ch.consume(q, rabbitmq.consuming().prefetch(5))?
+
+  ch.publish_confirmed("binx-rec-in-{stamp}", "orders.montreal", rabbitmq.message("one"))?
+  let first = got(orders)?
+  assert_eq(first.text(), "one")
+  first.ack()?
+
+  drop_connection("rec-all")?
+  assert_eq(next_event(events).starts_with("recovering: CONNECTION_FORCED"), true)
+  assert_eq(next_event(events), "recovered")
+
+  // Through both exchanges, to the queue with its new name, to the
+  // same consumer.
+  ch.publish_confirmed("binx-rec-in-{stamp}", "orders.quebec", rabbitmq.message("two"))?
+  ch.publish_confirmed("binx-rec-in-{stamp}", "refunds.laval", rabbitmq.message("not routed"))?
+  let second = got(orders)?
+  assert_eq(second.text(), "two")
+  second.ack()?
+  match orders.next_within(300)? {
+    some(d) -> panic("the binding removed came back: {d.text()}")
+    none -> {}
+  }
+  // (On a channel of its own: a queue not found closes the channel.)
+  let look = conn.channel()?
+  match look.inspect_queue("binx-rec-gone-{stamp}") {
+    ok(_) -> panic("a deleted queue came back")
+    err(e) -> assert_eq(kind(e), "NotFound")
+  }
+  match ch.inspect_queue(q) {
+    ok(_) -> panic("the old queue name still works")
+    err(e) -> assert_eq(kind(e), "NotFound")
+  }
+  conn.close()
+}
+
+fn test_an_ack_from_before_is_dropped() -> ! {
+  let conn = rabbitmq.connect(url("rec-ack", ""))?
+  let events = conn.events()?
+  let ch = conn.channel()?
+  let q = "binx-rec-ack-{time.now_ms()}"
+  let _ = ch.declare_queue(q, rabbitmq.queue().durable())?
+  let c = ch.consume(q, rabbitmq.consuming())?
+  ch.publish("", q, rabbitmq.message("hold me"))?
+  let held = got(c)?
+
+  drop_connection("rec-ack")?
+  assert_eq(next_event(events).starts_with("recovering"), true)
+  assert_eq(next_event(events), "recovered")
+
+  // Its number belongs to the old connection: nothing happens...
+  held.ack()?
+  // ...and the message comes again, to be acknowledged now.
+  let again = got(c)?
+  assert_eq(again.text(), "hold me")
+  assert_eq(again.redelivered, true)
+  again.ack()?
+  assert_eq(ch.delete_queue(q, false, false)?, 0)
+  conn.close()
+}
+
+fn test_confirms_from_before_still_count() -> ! {
+  let conn = rabbitmq.connect(url("rec-confirm", ""))?
+  let events = conn.events()?
+  let ch = conn.channel()?
+  ch.confirm()?
+  let q = ch.declare_queue("", rabbitmq.queue().exclusive())?.name
+  let early = ch.publish_later("", q, rabbitmq.message("confirmed before"))?
+  ch.wait_confirms()?
+
+  drop_connection("rec-confirm")?
+  assert_eq(next_event(events).starts_with("recovering"), true)
+  assert_eq(next_event(events), "recovered")
+  early.wait()?
+  conn.close()
+}
+
+// ------------------------------------------------ while it's down
+
+fn test_while_down_calls_fail_at_once() -> ! {
+  let conn = rabbitmq.connect(url("rec-down", "&recover_delay=2000"))?
+  let events = conn.events()?
+  let ch = conn.channel()?
+  ch.confirm()?
+  // Named here: a queue named by the server gets a new name when it's
+  // declared again.
+  let q = ch.declare_queue("binx-rec-down-{time.now_ms()}", rabbitmq.queue().durable())?.name
+  let c = ch.consume(q, rabbitmq.consuming())?
+  // A listener that stops listening: it ends at the next event (the
+  // drop), while the connection is down.
+  let gone = ch.events()?
+  gone.close()
+
+  drop_connection("rec-down")?
+  assert_eq(next_event(events).starts_with("recovering"), true)
+  assert_eq(conn.is_closed(), false)
+  match ch.declare_queue("binx-rec-down", rabbitmq.queue()) {
+    ok(_) -> panic("declared while down")
+    err(e) -> {
+      assert_eq(kind(e), "Unavailable")
+      assert_eq(e.fields["recovering"] ?? "", "yes")
+    }
+  }
+  match ch.publish("", q, rabbitmq.message("down")) {
+    ok -> panic("published while down")
+    err(e) -> assert_eq(e.fields["recovering"] ?? "", "yes")
+  }
+  match conn.channel() {
+    ok(_) -> panic("a channel while down")
+    err(e) -> assert_eq(e.fields["recovering"] ?? "", "yes")
+  }
+  // (auto_ack: no prefetch to set first.)
+  match ch.consume(q, rabbitmq.consuming().auto_ack()) {
+    ok(_) -> panic("consumed while down")
+    err(e) -> assert_eq(e.fields["recovering"] ?? "", "yes")
+  }
+  match ch.wait_confirms() {
+    ok -> panic("waited for confirms while down")
+    err(e) -> assert_eq(e.fields["recovering"] ?? "", "yes")
+  }
+  // Listening still works.
+  let more = ch.events()?
+
+  assert_eq(next_event(events), "recovered")
+  match more.receive_within(5_000) {
+    some(e) -> match e {
+      Recovered -> {}
+      _ -> panic("not the recovery")
+    }
+    none -> panic("the new listener heard nothing")
+  }
+  ch.publish("", q, rabbitmq.message("up"))?
+  let d = got(c)?
+  assert_eq(d.text(), "up")
+  d.ack()?
+  let _ = ch.delete_queue(q, false, false)?
+  conn.close()
+}
+
+fn test_closing_while_down_stops_trying() -> ! {
+  let conn = rabbitmq.connect(url("rec-close", "&recover_delay=5000"))?
+  let events = conn.events()?
+  let ch = conn.channel()?
+  ch.confirm()?
+  drop_connection("rec-close")?
+  assert_eq(next_event(events).starts_with("recovering"), true)
+  let started = time.now_ms()
+  conn.close()
+  assert_eq(time.now_ms() - started < 2_000, true)
+  assert_eq(conn.is_closed(), true)
+  assert_eq(next_event(events), "closed: closed")
+}
+
+fn test_giving_up() -> ! {
+  // Its own user, whose password changes.
+  let conn = rabbitmq.connect("amqp://quitter:quitter-secret@127.0.0.1:55672/?recover=true&recover_delay=100&recover_attempts=3&recover_max_delay=150&connection_name=rec-give-up")?
+  let events = conn.events()?
+  set_password("quitter", "not-the-right-one")?
+  drop_connection("rec-give-up") catch e {
+    set_password("quitter", "quitter-secret")?
+    return e
+  }
+  assert_eq(next_event(events).starts_with("recovering"), true)
+  let ended = next_event(events)
+  set_password("quitter", "quitter-secret")?
+  assert_eq(ended.starts_with("closed: CONNECTION_FORCED"), true)
+  assert_eq(ended.contains("could not reconnect in 3 tries"), true)
+  assert_eq(conn.is_closed(), true)
+}
+
+// ------------------------------------------------ refused on the way back
+
+fn test_what_is_refused_now_is_left_out() -> ! {
+  let conn = rabbitmq.connect(url("rec-refused", "&recover_delay=1500"))?
+  let events = conn.events()?
+  let ch = conn.channel()?
+  ch.qos(3, false)?
+  ch.tx()?
+  let stamp = "{time.now_ms()}"
+  let changed = "binx-rec-changed-{stamp}"
+  let _ = ch.declare_queue(changed, rabbitmq.queue().durable())?
+  let _ = ch.declare_queue("binx-rec-kept-{stamp}", rabbitmq.queue().durable())?
+  ch.bind_queue("binx-rec-kept-{stamp}", "amq.direct", "kept-{stamp}", {})?
+
+  drop_connection("rec-refused")?
+  assert_eq(next_event(events).starts_with("recovering"), true)
+  // Meanwhile someone declares the queue again with other settings.
+  let _ = admin().delete("http://127.0.0.1:55673/api/queues/%2F/{changed}")?
+  let _ = admin().with_body("\{\"durable\": true, \"arguments\": \{\"x-max-length\": 5}}", "application/json").send("PUT", "http://127.0.0.1:55673/api/queues/%2F/{changed}")?
+  assert_eq(next_event(events), "recovered")
+
+  // The rest is there: the binding works, and the channel is still
+  // transactional.
+  ch.publish("amq.direct", "kept-{stamp}", rabbitmq.message("routed"))?
+  ch.commit()?
+  assert_eq(ch.inspect_queue("binx-rec-kept-{stamp}")?.messages, 1)
+  let _ = ch.delete_queue("binx-rec-kept-{stamp}", false, false)?
+  ch.commit()?
+  let _ = ch.delete_queue(changed, false, false)?
+  conn.close()
+}

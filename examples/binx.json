@@ -1,0 +1,6 @@
+{
+  "name": "rabbitmq_examples",
+  "dependencies": {
+    "rabbitmq": ".."
+  }
+}

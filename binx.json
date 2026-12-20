@@ -1,0 +1,5 @@
+{
+  "name": "rabbitmq",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

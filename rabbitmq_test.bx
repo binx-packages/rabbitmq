@@ -1,0 +1,1026 @@
+// Against a real RabbitMQ: run with ./test.sh (RabbitMQ in Docker).
+
+import rabbitmq
+import time
+
+fn url() -> String {
+  "amqp://binx:binx-secret@127.0.0.1:55672/"
+}
+
+fn connect() -> rabbitmq.Conn! {
+  rabbitmq.connect(url())
+}
+
+// A queue only this connection sees, deleted with it.
+fn fresh(ch: rabbitmq.Ch) -> String! {
+  ch.declare_queue("", rabbitmq.queue().exclusive())?.name
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Forbidden -> "Forbidden"
+    Unauthorized -> "Unauthorized"
+    NotFound -> "NotFound"
+    Conflict -> "Conflict"
+    Invalid -> "Invalid"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+fn next(c: rabbitmq.Consumer) -> rabbitmq.Delivery! {
+  match c.next_within(5_000)? {
+    some(d) -> d
+    none -> Failed("nothing came in 5 s")
+  }
+}
+
+// Is the queue empty? (What `get` takes is acknowledged.)
+fn nothing_in(ch: rabbitmq.Ch, q: String) -> Bool! {
+  match ch.get(q, true)? {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn ended(c: rabbitmq.Consumer) -> Bool {
+  match c.next() {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn got(ch: rabbitmq.Ch, q: String) -> rabbitmq.Delivery! {
+  // A message published a moment ago may still be on its way.
+  var tries = 0
+  while tries < 50 {
+    match ch.get(q, false)? {
+      some(d) -> return d
+      none -> time.sleep(20)
+    }
+    tries += 1
+  }
+  Failed("nothing in {q}")
+}
+
+// ------------------------------------------------ connecting
+
+fn test_the_server_says_who_it_is() -> ! {
+  let conn = connect()?
+  assert_eq(conn.server_version().starts_with("4."), true)
+  assert_eq((conn.server["product"] ?? rabbitmq.Nothing).text(), "RabbitMQ")
+  assert_eq(conn.heartbeat, 60)
+  assert_eq(conn.frame_max, 131072)
+  assert_eq(conn.is_closed(), false)
+  conn.close()
+  assert_eq(conn.is_closed(), true)
+  // Closing twice does nothing.
+  conn.close()
+}
+
+fn test_a_wrong_password() {
+  match rabbitmq.connect("amqp://binx:wrong@127.0.0.1:55672/") {
+    ok(_) -> panic("a wrong password was taken")
+    err(e) -> {
+      assert_eq(kind(e), "Unauthorized")
+      assert_eq(e.message.contains("wrong"), false)
+    }
+  }
+}
+
+fn test_a_virtual_host_the_user_cant_use() {
+  match rabbitmq.connect("amqp://reader:reader-secret@127.0.0.1:55672/shop") {
+    ok(_) -> panic("a forbidden virtual host was opened")
+    err(e) -> assert_eq(kind(e), "Forbidden")
+  }
+}
+
+fn test_another_virtual_host() -> ! {
+  let conn = rabbitmq.connect("amqp://binx:binx-secret@127.0.0.1:55672/shop")?
+  let ch = conn.channel()?
+  let _ = fresh(ch)?
+  conn.close()
+}
+
+fn test_the_amqplain_login() -> ! {
+  let conn = rabbitmq.connect(url() + "?auth_mechanism=amqplain&connection_name=amqplain%20test")?
+  conn.close()
+}
+
+fn test_a_login_the_server_doesnt_offer() {
+  match rabbitmq.connect("amqps://binx:binx-secret@127.0.0.1:55672/?auth_mechanism=external&certfile=c&keyfile=k") {
+    ok(_) -> panic("connected")
+    // No TLS on this port: the handshake fails first.
+    err(e) -> assert_eq(kind(e), "Unavailable")
+  }
+}
+
+fn test_nobody_listening() {
+  match rabbitmq.connect("amqp://127.0.0.1:1/?connection_timeout=2000") {
+    ok(_) -> panic("connected to nothing")
+    err(e) -> assert_eq(kind(e), "Unavailable")
+  }
+}
+
+fn test_heartbeats_keep_it_open() -> ! {
+  let conn = rabbitmq.connect(url() + "?heartbeat=1")?
+  assert_eq(conn.heartbeat, 1)
+  let ch = conn.channel()?
+  // RabbitMQ closes a connection silent for two heartbeats.
+  time.sleep(3_500)
+  let _ = fresh(ch)?
+  conn.close()
+}
+
+fn test_no_heartbeats() -> ! {
+  let conn = rabbitmq.connect(url() + "?heartbeat=0")?
+  assert_eq(conn.heartbeat, 0)
+  conn.close()
+}
+
+fn test_a_new_secret() -> ! {
+  let conn = connect()?
+  conn.update_secret("binx-secret", "rotation")?
+  let ch = conn.channel()?
+  let _ = fresh(ch)?
+  conn.close()
+}
+
+fn test_acknowledging_an_unknown_delivery() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let events = ch.events()?
+  // Acknowledgements have no answer: the server closes the channel after.
+  ch.ack(999, false)?
+  match events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Closed(why) -> assert_eq(why.contains("PRECONDITION_FAILED"), true)
+        _ -> panic("not a Closed event")
+      }
+    }
+    none -> panic("no event")
+  }
+  match ch.ack(1, false) {
+    ok -> panic("acknowledged on a closed channel")
+    err(e) -> assert_eq(e.message.contains("406"), true)
+  }
+  conn.close()
+}
+
+// ------------------------------------------------ channels
+
+fn test_channels_are_limited_and_reused() -> ! {
+  let conn = rabbitmq.connect(url() + "?channel_max=2")?
+  assert_eq(conn.channel_max, 2)
+  let a = conn.channel()?
+  let b = conn.channel()?
+  match conn.channel() {
+    ok(_) -> panic("a third channel")
+    err(e) -> assert_eq(e.message.contains("all 2 channels"), true)
+  }
+  a.close()
+  // Closing twice does nothing.
+  a.close()
+  let c = conn.channel()?
+  assert_eq(c.id, a.id)
+  let _ = fresh(b)?
+  conn.close()
+}
+
+fn test_a_closed_channel_says_so() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  ch.close()
+  match ch.declare_queue("", rabbitmq.queue()) {
+    ok(_) -> panic("a closed channel worked")
+    err(e) -> assert_eq(e.message.contains("is closed"), true)
+  }
+  match ch.publish("", "x", rabbitmq.message("x")) {
+    ok -> panic("published on a closed channel")
+    err(_) -> {}
+  }
+  match ch.wait_confirms() {
+    ok -> panic("confirms on a closed channel")
+    err(_) -> {}
+  }
+  match ch.events() {
+    ok(_) -> panic("events of a closed channel")
+    err(_) -> {}
+  }
+  conn.close()
+}
+
+fn test_a_channel_error_closes_only_that_channel() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let other = conn.channel()?
+  let events = ch.events()?
+  match ch.declare_queue("binx-missing-queue", rabbitmq.queue().passive()) {
+    ok(_) -> panic("a missing queue was found")
+    err(e) -> {
+      assert_eq(kind(e), "NotFound")
+      assert_eq(e.fields["code"] ?? "", "404")
+      assert_eq(e.fields["class_id"] ?? "", "50")
+      assert_eq(e.fields["method_id"] ?? "", "10")
+    }
+  }
+  match events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Closed(why) -> assert_eq(why.contains("NOT_FOUND"), true)
+        _ -> panic("not a Closed event")
+      }
+    }
+    none -> panic("no event")
+  }
+  match ch.purge_queue("x") {
+    ok(_) -> panic("the channel still works")
+    err(e) -> assert_eq(e.message.contains("closed by the server: 404"), true)
+  }
+  let _ = fresh(other)?
+  conn.close()
+}
+
+fn test_an_error_after_a_publish() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  // Publishing has no answer: the error closes the channel afterwards.
+  ch.publish("binx-no-such-exchange", "k", rabbitmq.message("x"))?
+  match ch.declare_queue("", rabbitmq.queue().exclusive()) {
+    ok(_) -> panic("the channel still works")
+    err(e) -> assert_eq(e.message.contains("NOT_FOUND") or e.message.contains("404"), true)
+  }
+  conn.close()
+}
+
+fn test_permissions() -> ! {
+  let conn = rabbitmq.connect("amqp://reader:reader-secret@127.0.0.1:55672/")?
+  let ch = conn.channel()?
+  match ch.declare_queue("binx-reader-queue", rabbitmq.queue()) {
+    ok(_) -> panic("the reader declared a queue")
+    err(e) -> assert_eq(kind(e), "Forbidden")
+  }
+  conn.close()
+}
+
+// ------------------------------------------------ queues
+
+fn test_a_queue_its_counts_and_its_end() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let name = "binx-orders-{time.now_ms()}"
+  let q = ch.declare_queue(name, rabbitmq.queue().durable())?
+  assert_eq(q.name, name)
+  assert_eq(q.messages, 0)
+  ch.publish_confirmed("", name, rabbitmq.message("one"))?
+  ch.publish_confirmed("", name, rabbitmq.message("two"))?
+  assert_eq(ch.inspect_queue(name)?.messages, 2)
+  // Not empty: refused, and the channel closes.
+  match ch.delete_queue(name, false, true) {
+    ok(_) -> panic("a full queue was deleted")
+    err(e) -> assert_eq(kind(e), "Conflict")
+  }
+  let ch2 = conn.channel()?
+  assert_eq(ch2.purge_queue(name)?, 2)
+  ch2.publish_confirmed("", name, rabbitmq.message("three"))?
+  assert_eq(ch2.delete_queue(name, true, false)?, 1)
+  conn.close()
+}
+
+fn test_declaring_again_with_other_settings() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let name = "binx-twice-{time.now_ms()}"
+  let _ = ch.declare_queue(name, rabbitmq.queue().durable().auto_delete())?
+  match ch.declare_queue(name, rabbitmq.queue().durable()) {
+    ok(_) -> panic("other settings were taken")
+    err(e) -> {
+      assert_eq(kind(e), "Conflict")
+      assert_eq(e.fields["code"] ?? "", "406")
+    }
+  }
+  let ch2 = conn.channel()?
+  let _ = ch2.delete_queue(name, false, false)?
+  conn.close()
+}
+
+fn test_queue_arguments() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = ch.declare_queue("", rabbitmq.queue()
+    .exclusive()
+    .message_ttl(60_000)
+    .expires(120_000)
+    .max_length(1000)
+    .max_bytes(1_000_000)
+    .overflow("reject-publish")
+    .max_priority(10)
+    .arg("x-queue-mode", rabbitmq.text("default")))?
+  assert_eq(q.name.starts_with("amq.gen-"), true)
+  conn.close()
+}
+
+fn test_a_bad_overflow() {
+  match connect() {
+    ok(conn) -> {
+      let ch = conn.channel() ?? panic("no channel")
+      match ch.declare_queue("", rabbitmq.queue().overflow("explode")) {
+        ok(_) -> panic("a bad overflow was taken")
+        // 406 PRECONDITION_FAILED.
+        err(e) -> assert_eq(kind(e), "Conflict")
+      }
+      conn.close()
+    }
+    err(e) -> panic(e.message)
+  }
+}
+
+fn test_priorities() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = ch.declare_queue("", rabbitmq.queue().exclusive().max_priority(9))?
+  ch.publish_confirmed("", q.name, rabbitmq.message("low").priority(1))?
+  ch.publish_confirmed("", q.name, rabbitmq.message("high").priority(9))?
+  assert_eq(got(ch, q.name)?.text(), "high")
+  assert_eq(got(ch, q.name)?.text(), "low")
+  match ch.publish("", q.name, rabbitmq.message("x").priority(256)) {
+    ok -> panic("a priority of 256 was taken")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  conn.close()
+}
+
+fn test_a_quorum_queue_and_its_delivery_limit() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let name = "binx-quorum-{time.now_ms()}"
+  let _ = ch.declare_queue(name, rabbitmq.queue().quorum().delivery_limit(1))?
+  ch.publish_confirmed("", name, rabbitmq.message("once"))?
+  // RabbitMQ 4 counts a delivery against the limit when its channel
+  // closes before acknowledging it (a requeue by nack doesn't count).
+  var tries = 0
+  var gone = false
+  while not gone and tries < 5 {
+    let reader = conn.channel()?
+    match reader.get(name, false)? {
+      some(d) -> assert_eq(d.redelivered, tries > 0)
+      none -> gone = true
+    }
+    reader.close()
+    tries += 1
+  }
+  assert_eq(tries, 3)
+  assert_eq(gone, true)
+  let _ = ch.delete_queue(name, false, false)?
+  conn.close()
+}
+
+fn test_a_stream() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let name = "binx-stream-{time.now_ms()}"
+  let _ = ch.declare_queue(name, rabbitmq.queue().stream())?
+  ch.publish_confirmed("", name, rabbitmq.message("first"))?
+  ch.publish_confirmed("", name, rabbitmq.message("second"))?
+  // Read from the start; a stream needs a prefetch and acknowledgements.
+  let c = ch.consume(name, rabbitmq.consuming().prefetch(10).offset(rabbitmq.text("first")))?
+  let a = next(c)?
+  assert_eq(a.text(), "first")
+  a.ack()?
+  let b = next(c)?
+  assert_eq(b.text(), "second")
+  b.ack()?
+  c.cancel()?
+  let _ = ch.delete_queue(name, false, false)?
+  conn.close()
+}
+
+fn test_setting_up_without_waiting() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let quick = ch.no_wait()
+  let stamp = "{time.now_ms()}"
+  quick.declare_exchange("binx-fast-{stamp}", rabbitmq.exchange("topic").durable())?
+  quick.declare_exchange("binx-fast-out-{stamp}", rabbitmq.exchange("fanout").auto_delete())?
+  quick.bind_exchange("binx-fast-out-{stamp}", "binx-fast-{stamp}", "#", {})?
+  for i in 0..20 {
+    let info = quick.declare_queue("binx-fast-{stamp}-{i}", rabbitmq.queue().durable())?
+    assert_eq(info.messages, 0)
+    quick.bind_queue("binx-fast-{stamp}-{i}", "binx-fast-{stamp}", "orders.{i}", {})?
+  }
+  // The answers didn't come back, but the server did it all, in order.
+  ch.publish_confirmed("binx-fast-{stamp}", "orders.7", rabbitmq.message("seven"))?
+  assert_eq(ch.inspect_queue("binx-fast-{stamp}-7")?.messages, 1)
+  assert_eq(quick.purge_queue("binx-fast-{stamp}-7")?, 0)
+  assert_eq(ch.inspect_queue("binx-fast-{stamp}-7")?.messages, 0)
+  quick.unbind_exchange("binx-fast-out-{stamp}", "binx-fast-{stamp}", "#", {})?
+  for i in 0..20 {
+    assert_eq(quick.delete_queue("binx-fast-{stamp}-{i}", false, false)?, 0)
+  }
+  quick.delete_exchange("binx-fast-{stamp}", false)?
+  match ch.declare_exchange("binx-fast-{stamp}", rabbitmq.exchange("topic").passive()) {
+    ok -> panic("the exchange is still there")
+    err(e) -> assert_eq(kind(e), "NotFound")
+  }
+  conn.close()
+}
+
+fn test_a_refusal_without_waiting_shows_later() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let quick = ch.no_wait()
+  match quick.declare_queue("", rabbitmq.queue()) {
+    ok(_) -> panic("a server-named queue without waiting")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  // Refused by the server (a missing queue): the channel closes, and its
+  // next call says why.
+  quick.declare_queue("binx-quick-missing-{time.now_ms()}", rabbitmq.queue().passive())?
+  match ch.declare_queue("", rabbitmq.queue().exclusive()) {
+    ok(_) -> panic("the channel still works")
+    err(e) -> assert_eq(e.message.contains("NOT_FOUND") or e.message.contains("404"), true)
+  }
+  conn.close()
+}
+
+// ------------------------------------------------ exchanges and routing
+
+fn test_routing_through_exchanges() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let stamp = "{time.now_ms()}"
+  let topic = "binx-topic-{stamp}"
+  let fan = "binx-fan-{stamp}"
+  ch.declare_exchange(topic, rabbitmq.exchange("topic"))?
+  ch.declare_exchange(fan, rabbitmq.exchange("fanout").durable())?
+  ch.bind_exchange(fan, topic, "orders.#", {})?
+  let q = fresh(ch)?
+  ch.bind_queue(q, fan, "", {})?
+  ch.publish_confirmed(topic, "orders.montreal", rabbitmq.message("routed"))?
+  ch.publish_confirmed(topic, "invoices.montreal", rabbitmq.message("not routed"))?
+  assert_eq(got(ch, q)?.text(), "routed")
+  assert_eq(nothing_in(ch, q)?, true)
+  ch.unbind_exchange(fan, topic, "orders.#", {})?
+  ch.unbind_queue(q, fan, "", {})?
+  ch.publish_confirmed(topic, "orders.quebec", rabbitmq.message("gone"))?
+  assert_eq(nothing_in(ch, q)?, true)
+  // Passive: it exists.
+  ch.declare_exchange(fan, rabbitmq.exchange("fanout").passive())?
+  ch.delete_exchange(fan, true)?
+  ch.delete_exchange(topic, false)?
+  conn.close()
+}
+
+fn test_headers_routing_and_arguments() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let name = "binx-headers-{time.now_ms()}"
+  ch.declare_exchange(name, rabbitmq.exchange("headers").auto_delete().arg("x-note", rabbitmq.text("test")))?
+  let q = fresh(ch)?
+  ch.bind_queue(q, name, "", {"x-match": rabbitmq.text("all"), "city": rabbitmq.text("Montreal")})?
+  ch.publish_confirmed(name, "", rabbitmq.message("yes").header("city", rabbitmq.text("Montreal")))?
+  ch.publish_confirmed(name, "", rabbitmq.message("no").header("city", rabbitmq.text("Laval")))?
+  assert_eq(got(ch, q)?.text(), "yes")
+  assert_eq(nothing_in(ch, q)?, true)
+  conn.close()
+}
+
+fn test_an_alternate_exchange() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let stamp = "{time.now_ms()}"
+  ch.declare_exchange("binx-alt-{stamp}", rabbitmq.exchange("fanout").auto_delete())?
+  let q = fresh(ch)?
+  ch.bind_queue(q, "binx-alt-{stamp}", "", {})?
+  ch.declare_exchange("binx-main-{stamp}", rabbitmq.exchange("direct").auto_delete().alternate("binx-alt-{stamp}"))?
+  ch.publish_confirmed("binx-main-{stamp}", "nobody", rabbitmq.message("caught"))?
+  assert_eq(got(ch, q)?.text(), "caught")
+  conn.close()
+}
+
+fn test_an_internal_exchange_refuses_publishes() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let name = "binx-internal-{time.now_ms()}"
+  ch.declare_exchange(name, rabbitmq.exchange("fanout").internal().auto_delete())?
+  match ch.publish_confirmed(name, "", rabbitmq.message("x")) {
+    ok -> panic("an internal exchange took a publish")
+    err(e) -> assert_eq(kind(e), "Forbidden")
+  }
+  conn.close()
+}
+
+fn test_dead_letters() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let stamp = "{time.now_ms()}"
+  ch.declare_exchange("binx-dlx-{stamp}", rabbitmq.exchange("direct").auto_delete())?
+  let failed = fresh(ch)?
+  ch.bind_queue(failed, "binx-dlx-{stamp}", "failed", {})?
+  let work = ch.declare_queue("", rabbitmq.queue().exclusive().dead_letters("binx-dlx-{stamp}").dead_letter_key("failed"))?.name
+  ch.publish_confirmed("", work, rabbitmq.message("bad order"))?
+  let d = got(ch, work)?
+  d.reject(false)?
+  let dead = got(ch, failed)?
+  assert_eq(dead.text(), "bad order")
+  match dead.header("x-death") {
+    some(v) -> {
+      match v {
+        Items(list) -> assert_eq(list.len(), 1)
+        _ -> panic("x-death isn't a list")
+      }
+    }
+    none -> panic("no x-death header")
+  }
+  match dead.header("missing") {
+    some(_) -> panic("a missing header")
+    none -> {}
+  }
+  conn.close()
+}
+
+// ------------------------------------------------ messages
+
+fn test_every_property_through_the_server() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  let at = time.from_unix_ms(1_766_000_000_000)
+  ch.publish_confirmed("", q, rabbitmq.message("\{\"id\": 42}")
+    .content_type("application/json")
+    .content_encoding("identity")
+    .persistent()
+    .headers({"city": rabbitmq.text("Montreal"), "count": rabbitmq.int(3), "list": rabbitmq.items([rabbitmq.flag(true)])})
+    .header("price", rabbitmq.Exact(1999, 2))
+    .header("at", rabbitmq.moment(at))
+    .header("ratio", rabbitmq.real(0.25))
+    .header("blob", rabbitmq.raw("ab".to_bytes()))
+    .header("nested", rabbitmq.table({"a": rabbitmq.int(1)}))
+    .header("big", rabbitmq.int(9_000_000_000))
+    .header("void", rabbitmq.Nothing)
+    .correlation_id("c-7")
+    .reply_to("answers")
+    .expires_in(60_000)
+    .message_id("m-7")
+    .timestamp(at)
+    .kind("order.created")
+    .user_id("binx")
+    .app_id("shop")
+    .priority(3))?
+  let d = got(ch, q)?
+  let p = d.props
+  assert_eq(d.text(), "\{\"id\": 42}")
+  assert_eq(d.exchange, "")
+  assert_eq(d.routing_key, q)
+  assert_eq(d.remaining, 0)
+  assert_eq(p.content_type, "application/json")
+  assert_eq(p.content_encoding, "identity")
+  assert_eq(p.delivery_mode, 2)
+  assert_eq(p.priority, 3)
+  assert_eq(p.correlation_id, "c-7")
+  assert_eq(p.reply_to, "answers")
+  assert_eq(p.expiration, "60000")
+  assert_eq(p.message_id, "m-7")
+  assert_eq(p.timestamp, 1_766_000_000_000)
+  assert_eq(p.kind, "order.created")
+  assert_eq(p.user_id, "binx")
+  assert_eq(p.app_id, "shop")
+  assert_eq((d.header("city") ?? rabbitmq.Nothing).text(), "Montreal")
+  assert_eq((d.header("count") ?? rabbitmq.Nothing).int() ?? 0, 3)
+  assert_eq((d.header("price") ?? rabbitmq.Nothing).text(), "19.99")
+  assert_eq((d.header("at") ?? rabbitmq.Nothing).int() ?? 0, 1_766_000_000_000)
+  assert_eq((d.header("ratio") ?? rabbitmq.Nothing).text(), "0.25")
+  assert_eq((d.header("blob") ?? rabbitmq.Nothing).text(), "ab")
+  assert_eq((d.header("big") ?? rabbitmq.Nothing).int() ?? 0, 9_000_000_000)
+  d.ack()?
+  conn.close()
+}
+
+fn test_transient_and_binary_messages() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  let data = Bytes.from_list([0, 1, 254, 255]) ?? "".to_bytes()
+  ch.publish_confirmed("", q, rabbitmq.message_bytes(data).transient())?
+  let d = got(ch, q)?
+  assert_eq(d.body.hex(), "0001feff")
+  assert_eq(d.text(), "")
+  assert_eq(d.props.delivery_mode, 1)
+  conn.close()
+}
+
+fn test_a_large_message_in_small_frames() -> ! {
+  let conn = rabbitmq.connect(url() + "?frame_max=8192")?
+  assert_eq(conn.frame_max, 8192)
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  var body = ""
+  while body.len() < 200_000 {
+    body = body + "Montreal, Quebec. "
+  }
+  ch.publish_confirmed("", q, rabbitmq.message(body))?
+  let c = ch.consume(q, rabbitmq.consuming().auto_ack())?
+  assert_eq(next(c)?.text(), body)
+  // An empty one too.
+  ch.publish_confirmed("", q, rabbitmq.message(""))?
+  assert_eq(next(c)?.text(), "")
+  conn.close()
+}
+
+fn test_a_message_that_expires() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  ch.publish_confirmed("", q, rabbitmq.message("soon gone").expires_in(1))?
+  time.sleep(300)
+  assert_eq(nothing_in(ch, q)?, true)
+  conn.close()
+}
+
+fn test_bad_names_are_refused_before_sending() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  var long = ""
+  while long.len() < 256 {
+    long = long + "q"
+  }
+  match ch.declare_queue(long, rabbitmq.queue()) {
+    ok(_) -> panic("a long name was taken")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  match ch.publish("", long, rabbitmq.message("x")) {
+    ok -> panic("a long routing key was taken")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  match ch.publish("", "q", rabbitmq.message("x").message_id(long)) {
+    ok -> panic("a long message id was taken")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  match ch.qos(70_000, false) {
+    ok -> panic("a prefetch of 70000 was taken")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  match ch.consume("", rabbitmq.consuming().tag(long)) {
+    ok(_) -> panic("a long tag was taken")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  // The channel still works: nothing was sent.
+  let _ = fresh(ch)?
+  conn.close()
+}
+
+// ------------------------------------------------ getting and consuming
+
+fn test_get_counts_what_remains() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  assert_eq(nothing_in(ch, q)?, true)
+  ch.publish_confirmed("", q, rabbitmq.message("a"))?
+  ch.publish_confirmed("", q, rabbitmq.message("b"))?
+  let a = got(ch, q)?
+  assert_eq(a.remaining, 1)
+  assert_eq(a.consumer, "")
+  // Not acknowledged: back to the queue, delivered again.
+  a.nack(true)?
+  let again = got(ch, q)?
+  assert_eq(again.text(), "a")
+  assert_eq(again.redelivered, true)
+  conn.close()
+}
+
+fn test_acknowledging_many_at_once() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  for i in 0..5 {
+    ch.publish("", q, rabbitmq.message("m{i}"))?
+  }
+  ch.wait_confirms() catch e {
+    // Confirms aren't on yet here.
+    assert_eq(e.message.contains("confirms are off"), true)
+  }
+  let c = ch.consume(q, rabbitmq.consuming().prefetch(10).tag("binx-many"))?
+  var last = 0
+  for i in 0..5 {
+    let d = next(c)?
+    assert_eq(d.consumer, "binx-many")
+    last = d.tag
+  }
+  ch.ack(last, true)?
+  c.cancel()?
+  // Cancelled: nothing more, and then it says so.
+  assert_eq(ended(c), true)
+  match c.next_within(100) {
+    ok(_) -> panic("an ended consumer gave something")
+    err(e) -> assert_eq(e.message.contains("ended"), true)
+  }
+  // Every one acknowledged: the queue is empty.
+  assert_eq(ch.inspect_queue(q)?.messages, 0)
+  conn.close()
+}
+
+fn test_nack_many_and_recover() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  ch.publish_confirmed("", q, rabbitmq.message("one"))?
+  ch.publish_confirmed("", q, rabbitmq.message("two"))?
+  let c = ch.consume(q, rabbitmq.consuming())?
+  let _ = next(c)?
+  let second = next(c)?
+  ch.nack(second.tag, true, true)?
+  let back = next(c)?
+  assert_eq(back.redelivered, true)
+  ch.recover(true)?
+  let again = next(c)?
+  assert_eq(again.redelivered, true)
+  ch.reject(again.tag, false)?
+  conn.close()
+}
+
+fn test_an_exclusive_consumer() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  let _ = ch.consume(q, rabbitmq.consuming().exclusive().priority(5).arg("x-note", rabbitmq.int(1)))?
+  match ch.consume(q, rabbitmq.consuming()) {
+    ok(_) -> panic("a second consumer on an exclusive one")
+    err(e) -> assert_eq(kind(e), "Forbidden")
+  }
+  conn.close()
+}
+
+fn test_the_server_cancels_a_consumer() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let events = ch.events()?
+  let name = "binx-cancelled-{time.now_ms()}"
+  let _ = ch.declare_queue(name, rabbitmq.queue().durable())?
+  let c = ch.consume(name, rabbitmq.consuming())?
+  let other = conn.channel()?
+  let _ = other.delete_queue(name, false, false)?
+  match events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Cancelled(tag) -> assert_eq(tag, c.tag)
+        _ -> panic("not a Cancelled event")
+      }
+    }
+    none -> panic("no event")
+  }
+  assert_eq(ended(c), true)
+  conn.close()
+}
+
+fn test_a_mandatory_message_comes_back() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let events = ch.events()?
+  ch.publish_confirmed("", "binx-nobody-{time.now_ms()}", rabbitmq.message("lost").mandatory().message_id("r-1"))?
+  match events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Returned(code, reason, exchange, key, body, props) -> {
+          assert_eq(code, 312)
+          assert_eq(reason, "NO_ROUTE")
+          assert_eq(exchange, "")
+          assert_eq(key.starts_with("binx-nobody-"), true)
+          assert_eq(body.to_string() ?? "", "lost")
+          assert_eq(props.message_id, "r-1")
+        }
+        _ -> panic("not a Returned event")
+      }
+    }
+    none -> panic("no event")
+  }
+  conn.close()
+}
+
+fn test_a_consumer_that_stops_reading() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  let c = ch.consume(q, rabbitmq.consuming().auto_ack())?
+  // Closing its channel ends the consumer's process: the connection
+  // cancels it, and every other channel carries on.
+  c.deliveries.close()
+  ch.publish_confirmed("", q, rabbitmq.message("into the void"))?
+  time.sleep(300)
+  let other = conn.channel()?
+  let _ = fresh(other)?
+  conn.close()
+}
+
+fn test_closing_ends_consumers_and_events() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  let c = ch.consume(q, rabbitmq.consuming())?
+  let ch_events = ch.events()?
+  let conn_events = conn.events()?
+  ch.close()
+  assert_eq(ended(c), true)
+  match ch_events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Closed(why) -> assert_eq(why, "closed")
+        _ -> panic("not Closed")
+      }
+    }
+    none -> panic("no event")
+  }
+  conn.close()
+  match conn_events.receive_within(5_000) {
+    some(ev) -> {
+      match ev {
+        Closed(why) -> assert_eq(why, "closed")
+        _ -> panic("not Closed")
+      }
+    }
+    none -> panic("no event")
+  }
+  match conn_events.receive() {
+    some(_) -> panic("an event after Closed")
+    none -> {}
+  }
+}
+
+// ------------------------------------------------ confirms and transactions
+
+fn test_many_confirms_at_once() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  ch.confirm()?
+  // Twice does nothing.
+  ch.confirm()?
+  var waiting: List[rabbitmq.Confirmation] = []
+  for i in 0..50 {
+    waiting.push(ch.publish_later("", q, rabbitmq.message("{i}"))?)
+  }
+  ch.wait_confirms()?
+  for w in waiting {
+    w.wait()?
+  }
+  assert_eq(ch.inspect_queue(q)?.messages, 50)
+  conn.close()
+}
+
+fn test_a_refused_message() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = ch.declare_queue("", rabbitmq.queue().exclusive().max_length(1).overflow("reject-publish"))?.name
+  ch.publish_confirmed("", q, rabbitmq.message("fits"))?
+  match ch.publish_confirmed("", q, rabbitmq.message("doesn't")) {
+    ok -> panic("a full queue took it")
+    err(e) -> assert_eq(e.fields["nack"] ?? "", "yes")
+  }
+  match ch.wait_confirms() {
+    ok -> panic("every confirm was fine")
+    err(e) -> assert_eq(e.fields["nack"] ?? "", "yes")
+  }
+  conn.close()
+}
+
+fn test_transactions() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  ch.tx()?
+  ch.publish("", q, rabbitmq.message("rolled back"))?
+  ch.rollback()?
+  ch.publish("", q, rabbitmq.message("committed"))?
+  ch.commit()?
+  let reader = conn.channel()?
+  assert_eq(got(reader, q)?.text(), "committed")
+  assert_eq(nothing_in(reader, q)?, true)
+  conn.close()
+}
+
+fn test_a_single_active_consumer() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let name = "binx-single-{time.now_ms()}"
+  let _ = ch.declare_queue(name, rabbitmq.queue().durable().single_active_consumer())?
+  let first = ch.consume(name, rabbitmq.consuming().auto_ack())?
+  let second = ch.consume(name, rabbitmq.consuming().auto_ack())?
+  ch.publish_confirmed("", name, rabbitmq.message("to the first"))?
+  assert_eq(next(first)?.text(), "to the first")
+  match second.next_within(300)? {
+    some(_) -> panic("the second consumer got it")
+    none -> {}
+  }
+  let _ = ch.delete_queue(name, false, false)?
+  conn.close()
+}
+
+fn test_flow() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  ch.flow(true)?
+  conn.close()
+}
+
+// ------------------------------------------------ sharing a connection
+
+fn publisher(conn: rabbitmq.Conn, q: String, from: Int, done: Channel[Bool]) {
+  let ch = conn.channel() ?? panic("no channel")
+  for i in 0..100 {
+    ch.publish_confirmed("", q, rabbitmq.message("{from}-{i}")) catch e { panic(e.message) }
+  }
+  ch.close()
+  done.send(true)
+}
+
+fn test_many_processes_share_one_connection() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let q = fresh(ch)?
+  let done: Channel[Bool] = channel()
+  for p in 0..20 {
+    spawn publisher(conn, q, p, done)
+  }
+  for _ in 0..20 {
+    let _ = done.receive()
+  }
+  let c = ch.consume(q, rabbitmq.consuming().prefetch(500))?
+  var count = 0
+  while count < 2000 {
+    let d = next(c)?
+    d.ack()?
+    count += 1
+  }
+  conn.close()
+}
+
+// ------------------------------------------------ time limits and tracing
+
+fn test_a_time_limit() -> ! {
+  let conn = connect()?.with_timeout(-5)
+  assert_eq(conn.timeout_ms, 0)
+  let ch = conn.channel()?
+  let _ = fresh(ch)?
+  conn.close()
+  let quick = connect()?.with_timeout(10_000)
+  assert_eq(quick.timeout_ms, 10_000)
+  quick.close()
+}
+
+// Is every one of `wanted` in `list`?
+fn has_all(list: List[String], wanted: List[String]) -> Bool {
+  let all = "|" + list.join("|") + "|"
+  for w in wanted {
+    if not all.contains("|" + w + "|") {
+      return false
+    }
+  }
+  true
+}
+
+fn test_tracing() -> ! {
+  let started: Channel[List[String]] = channel()
+  let ended: Channel[List[String]] = channel()
+  let conn = connect()?.traced(
+    fn(attrs: List[String]) -> String {
+    started.send(attrs)
+    "token"
+  },
+    fn(token: String, attrs: List[String]) {
+    ended.send(attrs)
+  })
+  let ch = conn.channel()?
+  let first = started.receive() ?? []
+  assert_eq(first[3], "channel.open")
+  let _ = ended.receive()
+  let q = fresh(ch)?
+  let _ = started.receive()
+  let _ = ended.receive()
+  ch.publish("", q, rabbitmq.message("x").message_id("t-1"))?
+  let p = started.receive() ?? []
+  assert_eq(has_all(p, ["publish", q, "messaging.rabbitmq.destination.routing_key"]), true)
+  assert_eq(has_all((ended.receive() ?? []), ["messaging.message.id", "t-1"]), true)
+  match ch.declare_queue("binx-missing-{time.now_ms()}", rabbitmq.queue().passive()) {
+    ok(_) -> panic("found")
+    err(_) -> {}
+  }
+  let _ = started.receive()
+  assert_eq(has_all((ended.receive() ?? []), ["error.type", "rabbitmq"]), true)
+  // A consumer's start is traced too, and its failure.
+  match ch.consume("x", rabbitmq.consuming()) {
+    ok(_) -> panic("a closed channel consumed")
+    err(_) -> {}
+  }
+  let _ = started.receive()
+  let _ = ended.receive()
+  let ch2 = conn.channel()?
+  let _ = started.receive()
+  let _ = ended.receive()
+  let c = ch2.consume(q, rabbitmq.consuming())?
+  let _ = c
+  let _ = started.receive()
+  let _ = ended.receive()
+  conn.close()
+}

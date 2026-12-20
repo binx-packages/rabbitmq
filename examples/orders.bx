@@ -1,0 +1,129 @@
+/*
+  A shop publishes its orders, workers handle them, and the ones that
+  fail go to a dead-letter queue to look at later: the usual way to use
+  RabbitMQ. Run it with the tests' server (../test.sh starts one, on
+  55672).
+*/
+
+import json
+import rabbitmq
+
+type Order {
+  id: Int
+  city: String
+  total: Int
+}
+
+// ---------------------------------------------------------------- setting up
+
+// The exchange orders are published to, the queue workers read, and where
+// failed orders go. Declaring is idempotent: every program can do it.
+fn set_up(ch: rabbitmq.Ch) -> ! {
+  ch.declare_exchange("example-orders", rabbitmq.exchange("topic").durable())?
+  ch.declare_exchange("example-failed", rabbitmq.exchange("fanout").durable())?
+
+  let _ = ch.declare_queue("example-failed-orders", rabbitmq.queue().durable())?
+  ch.bind_queue("example-failed-orders", "example-failed", "", {})?
+
+  // A quorum queue (replicated); a rejected order goes to example-failed.
+  let _ = ch.declare_queue("example-work", rabbitmq.queue()
+    .quorum()
+    .dead_letters("example-failed"))?
+  ch.bind_queue("example-work", "example-orders", "order.#", {})?
+}
+
+// ---------------------------------------------------------------- the shop
+
+// Publishes each order and waits for RabbitMQ to confirm it has it.
+fn publish(ch: rabbitmq.Ch, orders: List[Order]) -> ! {
+  for o in orders {
+    let m = rabbitmq.message(json.encode(o))
+      .content_type("application/json")
+      .persistent()
+      .message_id("order-{o.id}")
+      .header("city", rabbitmq.text(o.city))
+    ch.publish_confirmed("example-orders", "order.{o.city.lower()}", m)?
+  }
+}
+
+// ---------------------------------------------------------------- a worker
+
+/*
+  Handles orders as they come, at most 10 unacknowledged at a time. An
+  order that can't be handled is rejected without requeueing: RabbitMQ
+  sends it to the dead-letter exchange.
+*/
+fn worker(conn: rabbitmq.Conn, done: Channel[String]) -> ! {
+  let ch = conn.channel()?
+  let orders = ch.consume("example-work", rabbitmq.consuming().prefetch(10))?
+
+  while true {
+    match orders.next_within(1_000)? {
+      none -> break
+      some(d) -> {
+        let o: Order? = json.decode(d.text())
+        match o {
+          some(order) -> {
+            if order.total > 0 {
+              done.send("handled order {order.id} from {order.city}")
+              d.ack()?
+            } else {
+              d.reject(false)?
+            }
+          }
+          none -> d.reject(false)?
+        }
+      }
+    }
+  }
+  ch.close()
+}
+
+fn run_worker(conn: rabbitmq.Conn, done: Channel[String]) {
+  worker(conn, done) catch e {
+    done.send("worker failed: {e.message}")
+  }
+  done.send("")
+}
+
+// ---------------------------------------------------------------- main
+
+fn main() -> ! {
+  let conn = rabbitmq.connect("amqp://binx:binx-secret@127.0.0.1:55672/?connection_name=orders%20example")?
+  let ch = conn.channel()?
+  set_up(ch)?
+  let _ = ch.purge_queue("example-work")?
+  let _ = ch.purge_queue("example-failed-orders")?
+
+  publish(ch, [
+    Order(1, "Montreal", 120),
+    Order(2, "Quebec", 45),
+    Order(3, "Laval", 0),
+    Order(4, "Gatineau", 80),
+  ])?
+
+  // Two workers share the queue, each on its own channel of one connection.
+  let done: Channel[String] = channel()
+  spawn run_worker(conn, done)
+  spawn run_worker(conn, done)
+  var handled = 0
+  var finished = 0
+  while finished < 2 {
+    let said = done.receive() ?? ""
+    if said == "" {
+      finished += 1
+    } else if said.starts_with("handled") {
+      handled += 1
+    } else {
+      print(said)
+    }
+  }
+  print("{handled} orders handled")
+
+  // The order with a total of 0 was rejected: it's in the failed queue.
+  match ch.get("example-failed-orders", true)? {
+    some(d) -> print("failed: {d.props.message_id} from {(d.header("city") ?? rabbitmq.Nothing).text()}")
+    none -> print("no failed order")
+  }
+  conn.close()
+}

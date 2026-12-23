@@ -952,7 +952,7 @@ type Conn {
   fn is_closed(self) -> Bool {
     let reply: Channel[Bool] = channel()
     self.box.send(Ask(reply))
-    not (reply.receive_within(if self.timeout_ms > 0 { self.timeout_ms } else { 30_000 }) ?? false)
+    not (reply.receive_within(if self.timeout_ms > 0 { self.timeout_ms } else { 30_000 }).value() ?? false)
   }
 
   // Closes every channel and the connection, politely: RabbitMQ requeues
@@ -1384,11 +1384,11 @@ type Consumer {
   // The next message within `ms`, or none. Failed once the consumer has
   // ended, with why.
   fn next_within(self, ms: Int) -> Delivery?! {
-    match self.deliveries.receive_within(ms) {
+    match self.deliveries.receive_within(ms).value() {
       some(d) -> return d
       none -> {}
     }
-    match self.ended.receive_within(0) {
+    match self.ended.receive_within(0).value() {
       some(why) -> {
         self.ended.send(why)
         return Unavailable("rabbitmq: the consumer has ended: {why}")
@@ -1467,7 +1467,7 @@ private fn listen(conn: Conn, ch: Int) -> Channel[Event]! {
 // ------------------------------------------------ waiting for answers
 
 private fn wait_answer(conn: Conn, box: Channel[Answer!]) -> Answer! {
-  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms).value() } else { box.receive() }
   match got {
     some(r) -> r
     none -> late(conn)
@@ -1475,7 +1475,7 @@ private fn wait_answer(conn: Conn, box: Channel[Answer!]) -> Answer! {
 }
 
 private fn wait_int(conn: Conn, box: Channel[Int!]) -> Int! {
-  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms).value() } else { box.receive() }
   match got {
     some(r) -> r
     none -> late(conn)
@@ -1483,7 +1483,7 @@ private fn wait_int(conn: Conn, box: Channel[Int!]) -> Int! {
 }
 
 private fn wait_bool(conn: Conn, box: Channel[Bool!]) -> Bool! {
-  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms).value() } else { box.receive() }
   match got {
     some(r) -> r
     none -> late(conn)
@@ -2418,7 +2418,7 @@ type Owner {
     while self.dead == "" {
       let left = next_try - time.now_ms()
       if left > 0 {
-        match self.box.receive_within(left) {
+        match self.box.receive_within(left).value() {
           some(cmd) -> self.while_down(cmd, e)
           none -> {}
         }

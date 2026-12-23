@@ -178,7 +178,7 @@ fn kind(e: Error) -> String {
 // The connection's end, as its events say.
 fn closed_why(events: Channel[rabbitmq.Event]) -> String {
   while true {
-    match events.receive_within(5_000) {
+    match events.receive_within(5_000).value() {
       some(ev) -> {
         match ev {
           Closed(why) -> return why
@@ -460,7 +460,7 @@ fn test_notices() -> ! {
   forgotten.close()
   let ch = conn.channel()?
   let ch_events = ch.events()?
-  match conn_events.receive_within(5_000) {
+  match conn_events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Blocked(why) -> assert_eq(why, "low on memory")
@@ -469,7 +469,7 @@ fn test_notices() -> ! {
     }
     none -> panic("no Blocked")
   }
-  match conn_events.receive_within(5_000) {
+  match conn_events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Unblocked -> {}
@@ -478,7 +478,7 @@ fn test_notices() -> ! {
     }
     none -> panic("no Unblocked")
   }
-  match ch_events.receive_within(5_000) {
+  match ch_events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Flow(active) -> assert_eq(active, false)
@@ -512,7 +512,7 @@ fn test_the_server_cancels_and_waits_for_an_answer() -> ! {
   let ch = conn.channel()?
   let events = ch.events()?
   let c = ch.consume("work", rabbitmq.consuming())?
-  match events.receive_within(5_000) {
+  match events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Cancelled(tag) -> assert_eq(tag, c.tag)
@@ -770,7 +770,7 @@ fn test_a_server_that_stops_reading() -> ! {
   }
   assert_eq(conn.with_timeout(300).is_closed(), true)
   done.send(true)
-  let said = out.receive_within(5_000) ?? "nothing"
+  let said = out.receive_within(5_000).value() ?? "nothing"
   assert_eq(said.contains("broke while writing"), true)
 }
 
@@ -873,7 +873,7 @@ fn confirms_and_say(ch: rabbitmq.Ch, out: Channel[String]) {
 }
 
 fn event_name(events: Channel[rabbitmq.Event]) -> String {
-  match events.receive_within(10_000) {
+  match events.receive_within(10_000).value() {
     some(e) -> match e {
       Recovering(why) -> "recovering: {why}"
       Recovered -> "recovered"
@@ -900,9 +900,9 @@ fn test_what_was_pending_when_the_connection_was_lost() -> ! {
 
   assert_eq(event_name(events), "recovering: the server closed the connection")
   // What waited fails, saying the connection is being recovered.
-  assert_eq(said.receive_within(5_000) ?? "", "yes")
-  assert_eq(said.receive_within(5_000) ?? "", "yes")
-  assert_eq(said.receive_within(5_000) ?? "", "yes")
+  assert_eq(said.receive_within(5_000).value() ?? "", "yes")
+  assert_eq(said.receive_within(5_000).value() ?? "", "yes")
+  assert_eq(said.receive_within(5_000).value() ?? "", "yes")
   assert_eq(event_name(events), "recovered")
 
   // The confirms from before: one refused, one that never came.
@@ -945,7 +945,7 @@ fn test_a_message_lost_while_writing_is_sent_again() -> ! {
   spawn publish_big(ch, body, out)
   time.sleep(500)
   done.send(true)
-  let said = out.receive_within(10_000) ?? "nothing"
+  let said = out.receive_within(10_000).value() ?? "nothing"
   assert_eq(said.contains("send it again"), true)
   assert_eq(event_name(events).starts_with("recovering"), true)
   assert_eq(event_name(events), "recovered")

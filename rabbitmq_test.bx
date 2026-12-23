@@ -153,7 +153,7 @@ fn test_acknowledging_an_unknown_delivery() -> ! {
   let events = ch.events()?
   // Acknowledgements have no answer: the server closes the channel after.
   ch.ack(999, false)?
-  match events.receive_within(5_000) {
+  match events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Closed(why) -> assert_eq(why.contains("PRECONDITION_FAILED"), true)
@@ -226,7 +226,7 @@ fn test_a_channel_error_closes_only_that_channel() -> ! {
       assert_eq(e.fields["method_id"] ?? "", "10")
     }
   }
-  match events.receive_within(5_000) {
+  match events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Closed(why) -> assert_eq(why.contains("NOT_FOUND"), true)
@@ -762,7 +762,7 @@ fn test_the_server_cancels_a_consumer() -> ! {
   let c = ch.consume(name, rabbitmq.consuming())?
   let other = conn.channel()?
   let _ = other.delete_queue(name, false, false)?
-  match events.receive_within(5_000) {
+  match events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Cancelled(tag) -> assert_eq(tag, c.tag)
@@ -780,7 +780,7 @@ fn test_a_mandatory_message_comes_back() -> ! {
   let ch = conn.channel()?
   let events = ch.events()?
   ch.publish_confirmed("", "binx-nobody-{time.now_ms()}", rabbitmq.message("lost").mandatory().message_id("r-1"))?
-  match events.receive_within(5_000) {
+  match events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Returned(code, reason, exchange, key, body, props) -> {
@@ -823,7 +823,7 @@ fn test_closing_ends_consumers_and_events() -> ! {
   let conn_events = conn.events()?
   ch.close()
   assert_eq(ended(c), true)
-  match ch_events.receive_within(5_000) {
+  match ch_events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Closed(why) -> assert_eq(why, "closed")
@@ -833,7 +833,7 @@ fn test_closing_ends_consumers_and_events() -> ! {
     none -> panic("no event")
   }
   conn.close()
-  match conn_events.receive_within(5_000) {
+  match conn_events.receive_within(5_000).value() {
     some(ev) -> {
       match ev {
         Closed(why) -> assert_eq(why, "closed")

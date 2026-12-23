@@ -2,5 +2,10 @@
   "name": "rabbitmq_examples",
   "dependencies": {
     "rabbitmq": ".."
+  },
+  "permissions": {
+    "rabbitmq": [
+      "network"
+    ]
   }
 }

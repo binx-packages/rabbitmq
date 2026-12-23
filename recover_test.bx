@@ -50,7 +50,7 @@ fn set_password(user: String, p: String) -> ! {
 
 // The next event that isn't a flow or blocked notice, within 15 s.
 fn next_event(events: Channel[rabbitmq.Event]) -> String {
-  match events.receive_within(15_000) {
+  match events.receive_within(15_000).value() {
     some(e) -> match e {
       Recovering(why) -> "recovering: {why}"
       Recovered -> "recovered"
@@ -221,7 +221,7 @@ fn test_while_down_calls_fail_at_once() -> ! {
   let more = ch.events()?
 
   assert_eq(next_event(events), "recovered")
-  match more.receive_within(5_000) {
+  match more.receive_within(5_000).value() {
     some(e) -> match e {
       Recovered -> {}
       _ -> panic("not the recovery")

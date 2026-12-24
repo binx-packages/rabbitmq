@@ -985,12 +985,12 @@ fn test_tracing() -> ! {
   let ended: Channel[List[String]] = channel()
   let conn = connect()?.traced(
     fn(attrs: List[String]) -> String {
-    started.send(attrs)
-    "token"
-  },
+      started.send(attrs)
+      "token"
+    },
     fn(token: String, attrs: List[String]) {
-    ended.send(attrs)
-  })
+      ended.send(attrs)
+    })
   let ch = conn.channel()?
   let first = started.receive() ?? []
   assert_eq(first[3], "channel.open")

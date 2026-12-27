@@ -693,6 +693,29 @@ fn test_a_server_without_heartbeats() -> ! {
   assert_eq(closed_why(events), "no heartbeat from the server in 2 seconds")
 }
 
+// Opens channel 1, then neither reads nor says anything.
+fn frozen(l: net.Listener) {
+  var w = opened(l, 1)
+  w = wait_for(w, 20, 10).w
+  send(w, 1, 20, 11, rabbitmq.longstr(empty()))
+  time.sleep(60_000)
+  w.c.close()
+}
+
+// The connection's process is stuck writing a big message: the missing
+// heartbeats still end it.
+fn test_a_server_that_freezes_while_we_write() -> ! {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn frozen(l)
+  let conn = rabbitmq.connect("amqp://binx:pw@127.0.0.1:{l.port}/?heartbeat=1")?
+  let events = conn.events()?
+  let ch = conn.channel()?
+  let started = time.now_ms()
+  ch.publish("", "photos", rabbitmq.message("x".repeat(20_000_000))) catch gone {}
+  assert(closed_why(events) != "")
+  assert(time.now_ms() - started < 8_000)
+}
+
 fn never_closes(l: net.Listener) {
   let w = opened(l, 0)
   let x = wait_for(w, 10, 50)

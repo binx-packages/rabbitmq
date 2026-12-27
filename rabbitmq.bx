@@ -2722,6 +2722,9 @@ private fn read_frames(link: Link, box: Channel[Cmd], hb: Int, frame_max: Int, r
       at = 0
     }
     let got = link.recv(if hb > 0 { hb * 2000 } else { 0 }) catch e {
+      // Closed here: the connection's process may be in the middle of a
+      // write that a frozen server never takes, and this ends it.
+      link.shut()
       box.send(Lost("no heartbeat from the server in {hb * 2} seconds", gen))
       return
     }

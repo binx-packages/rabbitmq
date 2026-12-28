@@ -315,10 +315,19 @@ fn test_queue_arguments() -> ! {
     .expires(120_000)
     .max_length(1000)
     .max_bytes(1_000_000)
-    .overflow("reject-publish")
+    .overflow(rabbitmq.RejectPublish)
     .max_priority(10)
     .arg("x-queue-mode", rabbitmq.text("default")))?
   assert_eq(q.name.starts_with("amq.gen-"), true)
+  conn.close()
+}
+
+fn test_every_way_to_overflow_is_known_to_the_server() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  for how in rabbitmq.Overflow.all() {
+    let _ = ch.declare_queue("", rabbitmq.queue().exclusive().max_length(5).overflow(how))?
+  }
   conn.close()
 }
 
@@ -326,7 +335,7 @@ fn test_a_bad_overflow() {
   match connect() {
     ok(conn) -> {
       let ch = conn.channel() ?? panic("no channel")
-      match ch.declare_queue("", rabbitmq.queue().overflow("explode")) {
+      match ch.declare_queue("", rabbitmq.queue().arg("x-overflow", rabbitmq.text("explode"))) {
         ok(_) -> panic("a bad overflow was taken")
         // 406 PRECONDITION_FAILED.
         err(e) -> assert_eq(kind(e), "Conflict")
@@ -385,7 +394,7 @@ fn test_a_stream() -> ! {
   ch.publish_confirmed("", name, rabbitmq.message("first"))?
   ch.publish_confirmed("", name, rabbitmq.message("second"))?
   // Read from the start; a stream needs a prefetch and acknowledgements.
-  let c = ch.consume(name, rabbitmq.consuming().prefetch(10).offset(rabbitmq.text("first")))?
+  let c = ch.consume(name, rabbitmq.consuming().prefetch(10).offset(rabbitmq.First))?
   let a = next(c)?
   assert_eq(a.text(), "first")
   a.ack()?
@@ -397,13 +406,46 @@ fn test_a_stream() -> ! {
   conn.close()
 }
 
+// The first message a consumer that starts at `from` gets, or "none".
+fn starts_with(ch: rabbitmq.Ch, stream: String, from: rabbitmq.Start) -> String! {
+  let c = ch.consume(stream, rabbitmq.consuming().prefetch(10).offset(from))?
+  let got = match c.next_within(500)? {
+    some(d) -> d.text()
+    none -> "none"
+  }
+  c.cancel()?
+  got
+}
+
+fn test_where_a_consumer_starts_in_a_stream() -> ! {
+  let conn = connect()?
+  let ch = conn.channel()?
+  let name = "binx-stream-start-{time.now_ms()}"
+  let _ = ch.declare_queue(name, rabbitmq.queue().stream())?
+  // Confirmed one by one: each is a chunk of its own.
+  ch.publish_confirmed("", name, rabbitmq.message("zero"))?
+  ch.publish_confirmed("", name, rabbitmq.message("one"))?
+  ch.publish_confirmed("", name, rabbitmq.message("two"))?
+
+  // Each on its own channel: what a consumer didn't acknowledge stays with
+  // its channel.
+  assert_eq(starts_with(conn.channel()?, name, rabbitmq.First)?, "zero")
+  assert_eq(starts_with(conn.channel()?, name, rabbitmq.At(1))?, "one")
+  assert_eq(starts_with(conn.channel()?, name, rabbitmq.Last)?, "two")
+  assert_eq(starts_with(conn.channel()?, name, rabbitmq.Next)?, "none")
+  assert_eq(starts_with(conn.channel()?, name, rabbitmq.Since(time.now().add_hours(-1)))?, "zero")
+  assert_eq(starts_with(conn.channel()?, name, rabbitmq.Within("1h"))?, "zero")
+  let _ = ch.delete_queue(name, false, false)?
+  conn.close()
+}
+
 fn test_setting_up_without_waiting() -> ! {
   let conn = connect()?
   let ch = conn.channel()?
   let quick = ch.no_wait()
   let stamp = "{time.now_ms()}"
-  quick.declare_exchange("binx-fast-{stamp}", rabbitmq.exchange("topic").durable())?
-  quick.declare_exchange("binx-fast-out-{stamp}", rabbitmq.exchange("fanout").auto_delete())?
+  quick.declare_exchange("binx-fast-{stamp}", rabbitmq.exchange(rabbitmq.Topic).durable())?
+  quick.declare_exchange("binx-fast-out-{stamp}", rabbitmq.exchange(rabbitmq.Fanout).auto_delete())?
   quick.bind_exchange("binx-fast-out-{stamp}", "binx-fast-{stamp}", "#", {})?
   for i in 0..20 {
     let info = quick.declare_queue("binx-fast-{stamp}-{i}", rabbitmq.queue().durable())?
@@ -420,7 +462,7 @@ fn test_setting_up_without_waiting() -> ! {
     assert_eq(quick.delete_queue("binx-fast-{stamp}-{i}", false, false)?, 0)
   }
   quick.delete_exchange("binx-fast-{stamp}", false)?
-  match ch.declare_exchange("binx-fast-{stamp}", rabbitmq.exchange("topic").passive()) {
+  match ch.declare_exchange("binx-fast-{stamp}", rabbitmq.exchange(rabbitmq.Topic).passive()) {
     ok -> panic("the exchange is still there")
     err(e) -> assert_eq(kind(e), "NotFound")
   }
@@ -453,8 +495,8 @@ fn test_routing_through_exchanges() -> ! {
   let stamp = "{time.now_ms()}"
   let topic = "binx-topic-{stamp}"
   let fan = "binx-fan-{stamp}"
-  ch.declare_exchange(topic, rabbitmq.exchange("topic"))?
-  ch.declare_exchange(fan, rabbitmq.exchange("fanout").durable())?
+  ch.declare_exchange(topic, rabbitmq.exchange(rabbitmq.Topic))?
+  ch.declare_exchange(fan, rabbitmq.exchange(rabbitmq.Fanout).durable())?
   ch.bind_exchange(fan, topic, "orders.#", {})?
   let q = fresh(ch)?
   ch.bind_queue(q, fan, "", {})?
@@ -467,7 +509,7 @@ fn test_routing_through_exchanges() -> ! {
   ch.publish_confirmed(topic, "orders.quebec", rabbitmq.message("gone"))?
   assert_eq(nothing_in(ch, q)?, true)
   // Passive: it exists.
-  ch.declare_exchange(fan, rabbitmq.exchange("fanout").passive())?
+  ch.declare_exchange(fan, rabbitmq.exchange(rabbitmq.Fanout).passive())?
   ch.delete_exchange(fan, true)?
   ch.delete_exchange(topic, false)?
   conn.close()
@@ -477,7 +519,7 @@ fn test_headers_routing_and_arguments() -> ! {
   let conn = connect()?
   let ch = conn.channel()?
   let name = "binx-headers-{time.now_ms()}"
-  ch.declare_exchange(name, rabbitmq.exchange("headers").auto_delete().arg("x-note", rabbitmq.text("test")))?
+  ch.declare_exchange(name, rabbitmq.exchange(rabbitmq.Headers).auto_delete().arg("x-note", rabbitmq.text("test")))?
   let q = fresh(ch)?
   ch.bind_queue(q, name, "", {"x-match": rabbitmq.text("all"), "city": rabbitmq.text("Montreal")})?
   ch.publish_confirmed(name, "", rabbitmq.message("yes").header("city", rabbitmq.text("Montreal")))?
@@ -487,14 +529,35 @@ fn test_headers_routing_and_arguments() -> ! {
   conn.close()
 }
 
+// The server itself says whether each kind's name is right (tests/data/
+// enabled_plugins turns on the plugins that come with it).
+fn test_every_kind_of_exchange_is_known_to_the_server() -> ! {
+  let conn = connect()?
+  let stamp = "{time.now_ms()}"
+  let bundled = [rabbitmq.Direct, rabbitmq.Fanout, rabbitmq.Topic, rabbitmq.Headers, rabbitmq.LocalRandom, rabbitmq.ConsistentHash, rabbitmq.ModulusHash, rabbitmq.Random, rabbitmq.RecentHistory, rabbitmq.OtherKind("x-random")]
+  let ch = conn.channel()?
+  for kind in bundled {
+    let name = "binx-kind-{kind.text()}-{stamp}"
+    ch.declare_exchange(name, rabbitmq.exchange(kind))?
+    ch.delete_exchange(name, false)?
+  }
+
+  // Its plugin is installed apart: this server only repeats the name.
+  match ch.declare_exchange("binx-delayed-{stamp}", rabbitmq.exchange(rabbitmq.Delayed)) {
+    ok -> panic("a kind of exchange without its plugin was taken")
+    err(e) -> assert(e.message.contains("x-delayed-message"))
+  }
+  conn.close()
+}
+
 fn test_an_alternate_exchange() -> ! {
   let conn = connect()?
   let ch = conn.channel()?
   let stamp = "{time.now_ms()}"
-  ch.declare_exchange("binx-alt-{stamp}", rabbitmq.exchange("fanout").auto_delete())?
+  ch.declare_exchange("binx-alt-{stamp}", rabbitmq.exchange(rabbitmq.Fanout).auto_delete())?
   let q = fresh(ch)?
   ch.bind_queue(q, "binx-alt-{stamp}", "", {})?
-  ch.declare_exchange("binx-main-{stamp}", rabbitmq.exchange("direct").auto_delete().alternate("binx-alt-{stamp}"))?
+  ch.declare_exchange("binx-main-{stamp}", rabbitmq.exchange(rabbitmq.Direct).auto_delete().alternate("binx-alt-{stamp}"))?
   ch.publish_confirmed("binx-main-{stamp}", "nobody", rabbitmq.message("caught"))?
   assert_eq(got(ch, q)?.text(), "caught")
   conn.close()
@@ -504,7 +567,7 @@ fn test_an_internal_exchange_refuses_publishes() -> ! {
   let conn = connect()?
   let ch = conn.channel()?
   let name = "binx-internal-{time.now_ms()}"
-  ch.declare_exchange(name, rabbitmq.exchange("fanout").internal().auto_delete())?
+  ch.declare_exchange(name, rabbitmq.exchange(rabbitmq.Fanout).internal().auto_delete())?
   match ch.publish_confirmed(name, "", rabbitmq.message("x")) {
     ok -> panic("an internal exchange took a publish")
     err(e) -> assert_eq(kind(e), "Forbidden")
@@ -516,7 +579,7 @@ fn test_dead_letters() -> ! {
   let conn = connect()?
   let ch = conn.channel()?
   let stamp = "{time.now_ms()}"
-  ch.declare_exchange("binx-dlx-{stamp}", rabbitmq.exchange("direct").auto_delete())?
+  ch.declare_exchange("binx-dlx-{stamp}", rabbitmq.exchange(rabbitmq.Direct).auto_delete())?
   let failed = fresh(ch)?
   ch.bind_queue(failed, "binx-dlx-{stamp}", "failed", {})?
   let work = ch.declare_queue("", rabbitmq.queue().exclusive().dead_letters("binx-dlx-{stamp}").dead_letter_key("failed"))?.name
@@ -872,7 +935,7 @@ fn test_many_confirms_at_once() -> ! {
 fn test_a_refused_message() -> ! {
   let conn = connect()?
   let ch = conn.channel()?
-  let q = ch.declare_queue("", rabbitmq.queue().exclusive().max_length(1).overflow("reject-publish"))?.name
+  let q = ch.declare_queue("", rabbitmq.queue().exclusive().max_length(1).overflow(rabbitmq.RejectPublish))?.name
   ch.publish_confirmed("", q, rabbitmq.message("fits"))?
   match ch.publish_confirmed("", q, rabbitmq.message("doesn't")) {
     ok -> panic("a full queue took it")

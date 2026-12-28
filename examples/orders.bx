@@ -19,8 +19,8 @@ type Order {
 // The exchange orders are published to, the queue workers read, and where
 // failed orders go. Declaring is idempotent: every program can do it.
 fn set_up(ch: rabbitmq.Ch) -> ! {
-  ch.declare_exchange("example-orders", rabbitmq.exchange("topic").durable())?
-  ch.declare_exchange("example-failed", rabbitmq.exchange("fanout").durable())?
+  ch.declare_exchange("example-orders", rabbitmq.exchange(rabbitmq.Topic).durable())?
+  ch.declare_exchange("example-failed", rabbitmq.exchange(rabbitmq.Fanout).durable())?
 
   let _ = ch.declare_queue("example-failed-orders", rabbitmq.queue().durable())?
   ch.bind_queue("example-failed-orders", "example-failed", "", {})?

@@ -92,6 +92,14 @@ fn connect(url: String) -> Conn! {
   open(parse_url(url)?)
 }
 
+// How a connection logs in: the address's `auth_mechanism`.
+enum Mechanism {
+  PlainLogin = "plain"
+  AmqPlain = "amqplain"
+  // By a TLS client certificate.
+  External = "external"
+}
+
 // What an address says.
 type Config {
   host: String
@@ -105,7 +113,7 @@ type Config {
   timeout: Int
   channel_max: Int
   frame_max: Int
-  mechanism: String
+  mechanism: Mechanism
   cert: String
   key: String
   ca: String
@@ -119,7 +127,7 @@ type Config {
 
 private fn parse_url(url: String) -> Config! {
   var rest = url.trim()
-  var cfg = Config("localhost", 5672, false, "guest", "guest", "/", 60, 30_000, 2047, 131072, "plain", "", "", "", "", "", false, 1_000, 30_000, 0)
+  var cfg = Config("localhost", 5672, false, "guest", "guest", "/", 60, 30_000, 2047, 131072, PlainLogin, "", "", "", "", "", false, 1_000, 30_000, 0)
   if rest.starts_with("amqps://") {
     cfg.secure = true
     cfg.port = 5671
@@ -205,11 +213,9 @@ private fn parse_url(url: String) -> Config! {
       "channel_max" -> cfg.channel_max = number(name, value, 1, 65535)?
       "frame_max" -> cfg.frame_max = number(name, value, 4096, 2147483647)?
       "auth_mechanism" -> {
-        let m = value.lower()
-        if m != "plain" and m != "amqplain" and m != "external" {
+        cfg.mechanism = Mechanism.from(value.lower()) catch {
           return Invalid("rabbitmq: auth_mechanism is plain, amqplain or external, got {value}")
         }
-        cfg.mechanism = m
       }
       "certfile" -> cfg.cert = value
       "keyfile" -> cfg.key = value
@@ -235,7 +241,7 @@ private fn parse_url(url: String) -> Config! {
   if (cfg.cert != "" or cfg.ca != "") and not cfg.secure {
     return Invalid("rabbitmq: certificates need TLS: use amqps://")
   }
-  if cfg.mechanism == "external" and cfg.cert == "" {
+  if cfg.mechanism == External and cfg.cert == "" {
     return Invalid("rabbitmq: auth_mechanism=external logs in with a TLS client certificate: give certfile and keyfile")
   }
   cfg
@@ -645,6 +651,16 @@ enum Event {
 
 // ================================================================ settings
 
+// What a full queue does with one more message.
+enum Overflow {
+  // Its oldest message goes: RabbitMQ's default.
+  DropHead = "drop-head"
+  // The new one is refused: a confirmed publish fails.
+  RejectPublish = "reject-publish"
+  // The same, and the refused message is dead-lettered.
+  RejectPublishDlx = "reject-publish-dlx"
+}
+
 /*
   How to declare a queue: `rabbitmq.queue()` and its settings.
 
@@ -718,9 +734,9 @@ type QueueSettings {
     self.arg("x-max-length-bytes", Number(n))
   }
 
-  // When full: "drop-head" (the default), "reject-publish" or "reject-publish-dlx".
-  fn overflow(self, how: String) -> QueueSettings {
-    self.arg("x-overflow", Text(how))
+  // What happens to one more message when it's full.
+  fn overflow(self, how: Overflow) -> QueueSettings {
+    self.arg("x-overflow", Text(how.text()))
   }
 
   // Rejected and expired messages go to this exchange ("" with a routing
@@ -767,12 +783,53 @@ type QueueInfo {
   consumers: Int
 }
 
-/*
-  How to declare an exchange: `rabbitmq.exchange("topic")` (or "direct",
-  "fanout", "headers", "x-delayed-message"...) and its settings.
-*/
+// How an exchange picks the queues of a message.
+enum ExchangeKind {
+  // The queues bound with exactly its routing key.
+  Direct
+  // Every queue bound to it.
+  Fanout
+  // By pattern: "order.montreal.*", "order.#".
+  Topic
+  // By its headers.
+  Headers
+  // One queue at random, among those on the node the publisher talks to.
+  LocalRandom
+
+  // The plugins that come with RabbitMQ, once enabled.
+  ConsistentHash
+  ModulusHash
+  Random
+  RecentHistory
+
+  // The delayed message plugin, installed apart.
+  Delayed
+
+  // Another plugin's: the name it registers, "x-...".
+  OtherKind(name: String)
+
+  // Its name in AMQP.
+  fn text(self) -> String {
+    match self {
+      Direct -> "direct"
+      Fanout -> "fanout"
+      Topic -> "topic"
+      Headers -> "headers"
+      LocalRandom -> "x-local-random"
+      ConsistentHash -> "x-consistent-hash"
+      ModulusHash -> "x-modulus-hash"
+      Random -> "x-random"
+      RecentHistory -> "x-recent-history"
+      Delayed -> "x-delayed-message"
+      OtherKind(name) -> name
+    }
+  }
+}
+
+// How to declare an exchange: `rabbitmq.exchange(rabbitmq.Topic)` and its
+// settings.
 type ExchangeSettings {
-  kind: String
+  kind: ExchangeKind
   is_passive: Bool
   is_durable: Bool
   is_auto_delete: Bool
@@ -818,8 +875,24 @@ type ExchangeSettings {
   }
 }
 
-fn exchange(kind: String) -> ExchangeSettings {
+fn exchange(kind: ExchangeKind) -> ExchangeSettings {
   ExchangeSettings(kind, false, false, false, false, {})
+}
+
+// Where a consumer starts in a stream.
+enum Start {
+  // The oldest message still there.
+  First
+  // The last chunk of messages written.
+  Last
+  // Only what comes after it starts: RabbitMQ's default.
+  Next
+  // The message with this offset (the header "x-stream-offset").
+  At(offset: Int)
+  // What was written from this moment on.
+  Since(moment: time.Time)
+  // What was written in the last while: "1h", "7D" (Y, M, D, h, m or s).
+  Within(interval: String)
 }
 
 /*
@@ -864,8 +937,16 @@ type Consuming {
     c
   }
 
-  // Streams: where to start ("first", "last", "next", an offset or a time).
-  fn offset(self, v: Value) -> Consuming {
+  // Streams: where to start.
+  fn offset(self, from: Start) -> Consuming {
+    let v = match from {
+      First -> Text("first")
+      Last -> Text("last")
+      Next -> Text("next")
+      At(n) -> Number(n)
+      Since(t) -> moment(t)
+      Within(interval) -> Text(interval)
+    }
     self.arg("x-stream-offset", v)
   }
 
@@ -1075,9 +1156,10 @@ type Ch {
 
   fn declare_exchange(self, name: String, s: ExchangeSettings) -> ! {
     check_name("exchange", name)?
-    check_name("exchange type", s.kind)?
+    let kind = s.kind.text()
+    check_name("exchange type", kind)?
     let bits = flags([s.is_passive, s.is_durable, s.is_auto_delete, s.is_internal, self.quick])
-    let m = method(40, 10, short(0) + shortstr(name) + shortstr(s.kind) + octet(bits) + encode_table(s.args)?)
+    let m = method(40, 10, short(0) + shortstr(name) + shortstr(kind) + octet(bits) + encode_table(s.args)?)
     self.ask("exchange.declare", m, 40, 11)?
     if not s.is_passive {
       remember(self, Replay("exchange", name, "", "", false, m))
@@ -2832,14 +2914,14 @@ private fn handshake(cfg: Config, link: Link, deadline: Int) -> Linked! {
     return Failed("rabbitmq: connection.start can't be read")
   }
   let mechanisms = mech_text.b.to_string() ?? ""
-  let mech = cfg.mechanism.upper()
+  let mech = cfg.mechanism.text().upper()
   if not offers(mechanisms, mech) {
     return Invalid("rabbitmq: the server doesn't offer the {mech} login (it offers {mechanisms})")
   }
   var response = empty()
-  if mech == "PLAIN" {
+  if cfg.mechanism == PlainLogin {
     response = zero() + cfg.user.to_bytes() + zero() + cfg.password.to_bytes()
-  } else if mech == "AMQPLAIN" {
+  } else if cfg.mechanism == AmqPlain {
     let t = encode_table({"LOGIN": Text(cfg.user), "PASSWORD": Text(cfg.password)})?
     response = t.slice(4, t.len())
   }

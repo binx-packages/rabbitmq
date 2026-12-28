@@ -16,7 +16,7 @@ fn test_the_defaults() -> ! {
   assert_eq(c.timeout, 30_000)
   assert_eq(c.channel_max, 2047)
   assert_eq(c.frame_max, 131072)
-  assert_eq(c.mechanism, "plain")
+  assert_eq(c.mechanism, rabbitmq.PlainLogin)
 }
 
 fn test_a_whole_address() -> ! {
@@ -96,14 +96,14 @@ fn test_every_setting() -> ! {
   assert_eq(c.timeout, 500)
   assert_eq(c.channel_max, 10)
   assert_eq(c.frame_max, 4096)
-  assert_eq(c.mechanism, "external")
+  assert_eq(c.mechanism, rabbitmq.External)
   assert_eq(c.cert, "c.pem")
   assert_eq(c.key, "k.pem")
   assert_eq(c.ca, "ca.pem")
   assert_eq(c.server_name, "rabbit.example")
   assert_eq(c.name, "shop orders")
-  assert_eq(rabbitmq.parse_url("amqp://h?auth_mechanism=amqplain")?.mechanism, "amqplain")
-  assert_eq(rabbitmq.parse_url("amqp://h?auth_mechanism=plain")?.mechanism, "plain")
+  assert_eq(rabbitmq.parse_url("amqp://h?auth_mechanism=amqplain")?.mechanism, rabbitmq.AmqPlain)
+  assert_eq(rabbitmq.parse_url("amqp://h?auth_mechanism=plain")?.mechanism, rabbitmq.PlainLogin)
 }
 
 // ------------------------------------------------ what it refuses

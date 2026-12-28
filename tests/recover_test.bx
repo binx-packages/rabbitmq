@@ -87,8 +87,8 @@ fn test_everything_comes_back() -> ! {
 
   // An exchange deleted with its last binding, and a queue named by the
   // server, deleted with the connection: both must be declared again.
-  ch.declare_exchange("binx-rec-{stamp}", rabbitmq.exchange("topic").auto_delete())?
-  ch.declare_exchange("binx-rec-in-{stamp}", rabbitmq.exchange("fanout").auto_delete())?
+  ch.declare_exchange("binx-rec-{stamp}", rabbitmq.exchange(rabbitmq.Topic).auto_delete())?
+  ch.declare_exchange("binx-rec-in-{stamp}", rabbitmq.exchange(rabbitmq.Fanout).auto_delete())?
   ch.bind_exchange("binx-rec-{stamp}", "binx-rec-in-{stamp}", "", {})?
   let q = ch.declare_queue("", rabbitmq.queue().exclusive())?.name
   ch.bind_queue(q, "binx-rec-{stamp}", "orders.#", {})?

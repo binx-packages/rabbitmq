@@ -107,7 +107,7 @@ A channel is a line of work on a connection: its own consumers, prefetch, confir
 ## Exchanges and queues
 
 ```
-ch.declare_exchange("orders", rabbitmq.exchange("topic").durable())?
+ch.declare_exchange("orders", rabbitmq.exchange(rabbitmq.Topic).durable())?
 let _ = ch.declare_queue("montreal-orders", rabbitmq.queue().quorum().dead_letters("failed"))?
 ch.bind_queue("montreal-orders", "orders", "order.montreal.*", {})?
 ```
@@ -122,14 +122,27 @@ ch.bind_queue("montreal-orders", "orders", "order.montreal.*", {})?
 | `stream()` | An append-only log that consumers read from any point (durable). |
 | `message_ttl(ms)` | Messages expire after `ms`. |
 | `expires(ms)` | The queue is deleted after `ms` without use. |
-| `max_length(n)`, `max_bytes(n)` | Limits; `overflow("reject-publish")` or `"drop-head"` (the default) says what happens past them. |
+| `max_length(n)`, `max_bytes(n)` | Limits. Past them, `overflow(how)` says what happens: `rabbitmq.DropHead` (the default: the oldest message goes), `rabbitmq.RejectPublish` (the new one is refused) or `rabbitmq.RejectPublishDlx` (refused, and dead-lettered). |
 | `dead_letters(exchange)`, `dead_letter_key(key)` | Where rejected, expired or dropped messages go. |
 | `max_priority(n)` | A priority queue, with priorities up to `n`. |
 | `delivery_limit(n)` | Quorum queues: dropped (or dead-lettered) after `n` failed deliveries. |
 | `single_active_consumer()` | Only one consumer at a time gets messages; another takes over if it goes. |
 | `arg(name, value)` | Any other argument (`x-...`). |
 
-`rabbitmq.exchange(kind)` takes `"direct"`, `"fanout"`, `"topic"`, `"headers"`, or a plugin's kind (`"x-delayed-message"`), with `durable()`, `auto_delete()`, `internal()` (only other exchanges publish to it), `passive()`, `alternate(exchange)` (where messages no queue takes go) and `arg(name, value)`.
+`rabbitmq.exchange(kind)` takes the kind of exchange:
+
+| Kind | Where a message goes |
+|---|---|
+| `rabbitmq.Direct` | The queues bound with exactly its routing key |
+| `rabbitmq.Fanout` | Every queue bound to it |
+| `rabbitmq.Topic` | By pattern: `order.montreal.*`, `order.#` |
+| `rabbitmq.Headers` | By its headers |
+| `rabbitmq.LocalRandom` | One queue at random, among those on the node the publisher talks to |
+| `rabbitmq.ConsistentHash`, `rabbitmq.ModulusHash`, `rabbitmq.Random`, `rabbitmq.RecentHistory` | The plugins that come with RabbitMQ, once enabled |
+| `rabbitmq.Delayed` | The delayed message plugin, installed apart: add `arg("x-delayed-type", rabbitmq.text("topic"))` |
+| `rabbitmq.OtherKind("x-...")` | Another plugin's |
+
+Its settings: `durable()`, `auto_delete()`, `internal()` (only other exchanges publish to it), `passive()`, `alternate(exchange)` (where messages no queue takes go) and `arg(name, value)`.
 
 | Function | Does |
 |---|---|
@@ -177,7 +190,7 @@ for d in c.deliveries {
 | `exclusive()` | The only consumer of the queue | off |
 | `tag(t)` | A name of your choice (RabbitMQ needs one; this package makes one up otherwise) | |
 | `priority(p)` | Consumers with a higher priority get messages first | |
-| `offset(v)` | Streams: where to start (`text("first")`, `"last"`, `"next"`, `int(offset)`, `moment(time)`) | |
+| `offset(from)` | Streams: where to start. `rabbitmq.First`, `rabbitmq.Last` (the last chunk written), `rabbitmq.Next`, `rabbitmq.At(500)` (an offset), `rabbitmq.Since(time)` or `rabbitmq.Within("1h")` | `rabbitmq.Next` |
 | `arg(name, value)` | Any other argument | |
 
 A consumer's messages come through its own process. If your code stops reading them, closes `c.deliveries`, or crashes, only that process ends: the connection cancels the consumer, and the others carry on. Its unacknowledged messages go back to the queue when the channel closes (or `ch.recover(true)` sends them again).

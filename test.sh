@@ -5,7 +5,7 @@
 # RabbitMQ 4.4 by default; 4.3 with RABBITMQ_VERSION=4.3 ./test.sh, and
 # both, one after the other, with ./test.sh --all.
 #
-# The server listens on 127.0.0.1:55672 (AMQP) and 127.0.0.1:55671 (TLS,
+# The server listens on 127.0.0.1:25672 (AMQP) and 127.0.0.1:25671 (TLS,
 # tests/data's certificates), with the user binx (password binx-secret, or
 # tests/data/client.pem for the EXTERNAL login), a user reader that can only
 # read, and the virtual hosts / and shop (tests/data/rabbitmq.conf).
@@ -29,7 +29,7 @@ esac
 
 name=binx-rabbitmq-test
 docker rm -fv "$name" >/dev/null 2>&1 || true
-docker run -d --name "$name" -p 127.0.0.1:55672:5672 -p 127.0.0.1:55671:5671 -p 127.0.0.1:55673:15672 \
+docker run -d --name "$name" -p 127.0.0.1:25672:5672 -p 127.0.0.1:25671:5671 -p 127.0.0.1:25673:15672 \
   -v "$PWD/tests/data:/testdata:ro" \
   -v "$PWD/tests/data/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro" \
   -v "$PWD/tests/data/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro" \
@@ -57,7 +57,7 @@ docker exec -u rabbitmq "$name" rabbitmqctl -q set_permissions -p shop binx '.*'
 docker exec -u rabbitmq "$name" rabbitmqctl -q add_user reader reader-secret >/dev/null
 docker exec -u rabbitmq "$name" rabbitmqctl -q set_permissions -p / reader '^$' '^$' '.*' >/dev/null
 # tests/recover_test.bx closes this user's connections through the management
-# API (127.0.0.1:55673), to see them come back.
+# API (127.0.0.1:25673), to see them come back.
 docker exec -u rabbitmq "$name" rabbitmqctl -q add_user recoverer recoverer-secret >/dev/null
 docker exec -u rabbitmq "$name" rabbitmqctl -q set_permissions -p / recoverer '.*' '.*' '.*' >/dev/null
 docker exec -u rabbitmq "$name" rabbitmqctl -q add_user quitter quitter-secret >/dev/null

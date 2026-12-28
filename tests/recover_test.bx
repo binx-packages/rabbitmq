@@ -1,6 +1,6 @@
 /*
   Recovery (recover=true) against a real RabbitMQ: run with ./test.sh.
-  The management API (127.0.0.1:55673) closes the user recoverer's
+  The management API (127.0.0.1:25673) closes the user recoverer's
   connections, as an operator or a restart would, and changes its
   password to keep it out.
 */
@@ -15,7 +15,7 @@ import time
   that connection is closed.
 */
 fn url(name: String, settings: String) -> String {
-  "amqp://recoverer:recoverer-secret@127.0.0.1:55672/?recover=true&recover_delay=100&connection_name={name}{settings}"
+  "amqp://recoverer:recoverer-secret@127.0.0.1:25672/?recover=true&recover_delay=100&connection_name={name}{settings}"
 }
 
 type Listed {
@@ -31,11 +31,11 @@ fn admin() -> http.Pending {
 fn drop_connection(name: String) -> ! {
   // The management API lists connections a moment after they open.
   for i in 0..150 {
-    let r = admin().get("http://127.0.0.1:55673/api/connections?columns=name,user_provided_name")?
+    let r = admin().get("http://127.0.0.1:25673/api/connections?columns=name,user_provided_name")?
     let listed: List[Listed]? = json.decode(r.body)
     for c in listed ?? [] {
       if (c.user_provided_name ?? "") == name {
-        let _ = admin().delete("http://127.0.0.1:55673/api/connections/{http.url_encode(c.name)}")?
+        let _ = admin().delete("http://127.0.0.1:25673/api/connections/{http.url_encode(c.name)}")?
         return
       }
     }
@@ -45,7 +45,7 @@ fn drop_connection(name: String) -> ! {
 }
 
 fn set_password(user: String, p: String) -> ! {
-  let _ = admin().with_body("\{\"password\": \"{p}\", \"tags\": \"\"}", "application/json").send("PUT", "http://127.0.0.1:55673/api/users/{user}")?
+  let _ = admin().with_body("\{\"password\": \"{p}\", \"tags\": \"\"}", "application/json").send("PUT", "http://127.0.0.1:25673/api/users/{user}")?
 }
 
 // The next event that isn't a flow or blocked notice, within 15 s.
@@ -252,7 +252,7 @@ fn test_closing_while_down_stops_trying() -> ! {
 
 fn test_giving_up() -> ! {
   // Its own user, whose password changes.
-  let conn = rabbitmq.connect("amqp://quitter:quitter-secret@127.0.0.1:55672/?recover=true&recover_delay=100&recover_attempts=3&recover_max_delay=150&connection_name=rec-give-up")?
+  let conn = rabbitmq.connect("amqp://quitter:quitter-secret@127.0.0.1:25672/?recover=true&recover_delay=100&recover_attempts=3&recover_max_delay=150&connection_name=rec-give-up")?
   let events = conn.events()?
   set_password("quitter", "not-the-right-one")?
   drop_connection("rec-give-up") catch e {
@@ -284,8 +284,8 @@ fn test_what_is_refused_now_is_left_out() -> ! {
   drop_connection("rec-refused")?
   assert_eq(next_event(events).starts_with("recovering"), true)
   // Meanwhile someone declares the queue again with other settings.
-  let _ = admin().delete("http://127.0.0.1:55673/api/queues/%2F/{changed}")?
-  let _ = admin().with_body("\{\"durable\": true, \"arguments\": \{\"x-max-length\": 5}}", "application/json").send("PUT", "http://127.0.0.1:55673/api/queues/%2F/{changed}")?
+  let _ = admin().delete("http://127.0.0.1:25673/api/queues/%2F/{changed}")?
+  let _ = admin().with_body("\{\"durable\": true, \"arguments\": \{\"x-max-length\": 5}}", "application/json").send("PUT", "http://127.0.0.1:25673/api/queues/%2F/{changed}")?
   assert_eq(next_event(events), "recovered")
 
   // The rest is there: the binding works, and the channel is still

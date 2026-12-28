@@ -4,7 +4,7 @@
 import rabbitmq
 
 fn secure(settings: String) -> String {
-  "amqps://binx:binx-secret@127.0.0.1:55671/?cacertfile=tests/data/ca.pem{settings}"
+  "amqps://binx:binx-secret@127.0.0.1:25671/?cacertfile=tests/data/ca.pem{settings}"
 }
 
 fn test_over_tls() -> ! {
@@ -52,7 +52,7 @@ fn test_the_name_checked_is_said_without_heartbeats() -> ! {
 }
 
 fn test_a_server_signed_by_a_stranger() {
-  match rabbitmq.connect("amqps://binx:binx-secret@127.0.0.1:55671/?cacertfile=tests/data/stranger-ca.pem") {
+  match rabbitmq.connect("amqps://binx:binx-secret@127.0.0.1:25671/?cacertfile=tests/data/stranger-ca.pem") {
     ok(_) -> panic("an untrusted server was trusted")
     err(e) -> {
       assert_eq(e.message.contains("TLS"), true)
@@ -62,7 +62,7 @@ fn test_a_server_signed_by_a_stranger() {
 }
 
 fn test_logging_in_with_a_certificate() -> ! {
-  let conn = rabbitmq.connect("amqps://127.0.0.1:55671/?cacertfile=tests/data/ca.pem&certfile=tests/data/client.pem&keyfile=tests/data/client.key&auth_mechanism=external")?
+  let conn = rabbitmq.connect("amqps://127.0.0.1:25671/?cacertfile=tests/data/ca.pem&certfile=tests/data/client.pem&keyfile=tests/data/client.key&auth_mechanism=external")?
   let ch = conn.channel()?
   let _ = ch.declare_queue("", rabbitmq.queue().exclusive())?
   conn.close()

@@ -4,7 +4,7 @@ import rabbitmq
 import time
 
 fn url() -> String {
-  "amqp://binx:binx-secret@127.0.0.1:55672/"
+  "amqp://binx:binx-secret@127.0.0.1:25672/"
 }
 
 fn connect() -> rabbitmq.Conn! {
@@ -80,7 +80,7 @@ fn test_the_server_says_who_it_is() -> ! {
 }
 
 fn test_a_wrong_password() {
-  match rabbitmq.connect("amqp://binx:wrong@127.0.0.1:55672/") {
+  match rabbitmq.connect("amqp://binx:wrong@127.0.0.1:25672/") {
     ok(_) -> panic("a wrong password was taken")
     err(e) -> {
       assert_eq(kind(e), "Unauthorized")
@@ -90,14 +90,14 @@ fn test_a_wrong_password() {
 }
 
 fn test_a_virtual_host_the_user_cant_use() {
-  match rabbitmq.connect("amqp://reader:reader-secret@127.0.0.1:55672/shop") {
+  match rabbitmq.connect("amqp://reader:reader-secret@127.0.0.1:25672/shop") {
     ok(_) -> panic("a forbidden virtual host was opened")
     err(e) -> assert_eq(kind(e), "Forbidden")
   }
 }
 
 fn test_another_virtual_host() -> ! {
-  let conn = rabbitmq.connect("amqp://binx:binx-secret@127.0.0.1:55672/shop")?
+  let conn = rabbitmq.connect("amqp://binx:binx-secret@127.0.0.1:25672/shop")?
   let ch = conn.channel()?
   let _ = fresh(ch)?
   conn.close()
@@ -109,7 +109,7 @@ fn test_the_amqplain_login() -> ! {
 }
 
 fn test_a_login_the_server_doesnt_offer() {
-  match rabbitmq.connect("amqps://binx:binx-secret@127.0.0.1:55672/?auth_mechanism=external&certfile=c&keyfile=k") {
+  match rabbitmq.connect("amqps://binx:binx-secret@127.0.0.1:25672/?auth_mechanism=external&certfile=c&keyfile=k") {
     ok(_) -> panic("connected")
     // No TLS on this port: the handshake fails first.
     err(e) -> assert_eq(kind(e), "Unavailable")
@@ -256,7 +256,7 @@ fn test_an_error_after_a_publish() -> ! {
 }
 
 fn test_permissions() -> ! {
-  let conn = rabbitmq.connect("amqp://reader:reader-secret@127.0.0.1:55672/")?
+  let conn = rabbitmq.connect("amqp://reader:reader-secret@127.0.0.1:25672/")?
   let ch = conn.channel()?
   match ch.declare_queue("binx-reader-queue", rabbitmq.queue()) {
     ok(_) -> panic("the reader declared a queue")

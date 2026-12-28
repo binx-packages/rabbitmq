@@ -2,7 +2,7 @@
   A shop publishes its orders, workers handle them, and the ones that
   fail go to a dead-letter queue to look at later: the usual way to use
   RabbitMQ. Run it with the tests' server (../test.sh starts one, on
-  55672).
+  25672).
 */
 
 import json
@@ -89,7 +89,7 @@ fn run_worker(conn: rabbitmq.Conn, done: Channel[String]) {
 // ---------------------------------------------------------------- main
 
 fn main() -> ! {
-  let conn = rabbitmq.connect("amqp://binx:binx-secret@127.0.0.1:55672/?connection_name=orders%20example")?
+  let conn = rabbitmq.connect("amqp://binx:binx-secret@127.0.0.1:25672/?connection_name=orders%20example")?
   let ch = conn.channel()?
   set_up(ch)?
   let _ = ch.purge_queue("example-work")?

@@ -297,7 +297,7 @@ RABBITMQ_VERSION=4.3 ./test.sh            # the other one
 ./test.sh --all                           # both, one after the other
 ```
 
-`test.sh` starts RabbitMQ in Docker (with TLS, the EXTERNAL login and the management API), runs every test with coverage, then runs [examples/orders.bx](examples/orders.bx). Less than 100% of the package's lines run is a failure. Recovery is tested by closing connections through the management API. What a healthy server never does (broken frames, a server that stops reading, drops in the middle of recovering) is played by pretend servers (`odd_test.bx`). The certificates in `testdata/` are for these tests only: the key of their certificate authority was thrown away.
+`test.sh` starts RabbitMQ in Docker (with TLS, the EXTERNAL login and the management API), runs every test with coverage, then runs [examples/orders.bx](examples/orders.bx). Less than 100% of the package's lines run is a failure. Recovery is tested by closing connections through the management API. What a healthy server never does (broken frames, a server that stops reading, drops in the middle of recovering) is played by pretend servers (`tests/odd_test.bx`). The certificates in `tests/data/` are for these tests only: the key of their certificate authority was thrown away.
 
 ## License
 
